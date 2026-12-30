@@ -1,0 +1,4 @@
+target/
+pdf_arena_repo/
+bench_pdfs/
+*.ppm

@@ -1,0 +1,142 @@
+%PDF-1.7
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [4 0 R 6 0 R 8 0 R] /Count 3 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>
+endobj
+5 0 obj
+<< /Length 2356 >>
+stream
+0.96 0.97 0.99 rg 24 24 564 744 re f
+0.12 0.24 0.48 RG 2 w 24 24 564 744 re S
+0.08 0.16 0.34 rg 24 676 564 92 re f
+0.22 0.62 0.96 rg 24 670 564 6 re f
+BT /F1 26 Tf 1 1 1 rg 1 0 0 1 48 726 Tm (ZPDF ZERO-BLOAT PDF READER) Tj ET
+BT /F1 14 Tf 0.78 0.88 1.0 rg 1 0 0 1 48 696 Tm (Rust x86-64 AVX2 BMI2 Native Wayland X11 Viewer) Tj ET
+0.90 0.95 1.00 rg 48 530 246 112 re f
+0.20 0.50 0.88 RG 1.5 w 48 530 246 112 re S
+BT /F1 15 Tf 0.08 0.22 0.48 rg 1 0 0 1 64 612 Tm (PERFORMANCE) Tj ET
+BT /F1 12 Tf 0.15 0.20 0.28 rg 1 0 0 1 64 584 Tm (Binary: 508 KB stripped) Tj ET
+BT /F1 12 Tf 0.15 0.20 0.28 rg 1 0 0 1 64 564 Tm (Pan avg: 1.137 ms / 879 FPS) Tj ET
+BT /F1 12 Tf 0.15 0.20 0.28 rg 1 0 0 1 64 544 Tm (AVX2 search: 0.447 ms 1000p) Tj ET
+0.90 0.98 0.93 rg 318 530 246 112 re f
+0.16 0.60 0.36 RG 1.5 w 318 530 246 112 re S
+BT /F1 15 Tf 0.08 0.34 0.20 rg 1 0 0 1 334 612 Tm (ARCHITECTURE) Tj ET
+BT /F1 12 Tf 0.15 0.24 0.18 rg 1 0 0 1 334 584 Tm (0 external crates) Tj ET
+BT /F1 12 Tf 0.15 0.24 0.18 rg 1 0 0 1 334 564 Tm (mmap + PageArena + SPSC) Tj ET
+BT /F1 12 Tf 0.15 0.24 0.18 rg 1 0 0 1 334 544 Tm (Wayland wl_shm + X11) Tj ET
+0.98 0.95 0.90 rg 48 340 516 164 re f
+0.86 0.46 0.12 RG 2 w 48 340 516 164 re S
+BT /F1 14 Tf 0.55 0.26 0.05 rg 1 0 0 1 64 476 Tm (ANTI-ALIASED CUBIC BEZIER CURVES) Tj ET
+0.12 0.45 0.88 RG 3 w 68 380 m 160 480 280 320 390 430 c 450 480 510 350 544 420 c S
+0.88 0.24 0.22 RG 3 w 68 430 m 180 330 300 475 410 375 c 470 330 510 460 544 385 c S
+0.14 0.64 0.40 RG 2.5 w 68 405 m 170 405 260 455 340 405 c 420 355 490 445 544 405 c S
+0.14 0.17 0.24 rg 48 92 516 218 re f
+BT /F1 16 Tf 0.98 0.80 0.24 rg 1 0 0 1 68 280 Tm (CONTROLS - PAGE 1 OF 3) Tj ET
+BT /F1 13 Tf 0.92 0.94 0.98 rg 1 0 0 1 68 248 Tm (j / k / Arrows   Scroll page) Tj ET
+BT /F1 13 Tf 0.92 0.94 0.98 rg 1 0 0 1 68 224 Tm (+ / - / 0        Zoom in / out / reset) Tj ET
+BT /F1 13 Tf 0.92 0.94 0.98 rg 1 0 0 1 68 200 Tm (Mouse wheel/drag Pan viewport) Tj ET
+BT /F1 13 Tf 0.92 0.94 0.98 rg 1 0 0 1 68 176 Tm (g + num + Enter  Jump to page) Tj ET
+BT /F1 13 Tf 0.92 0.94 0.98 rg 1 0 0 1 68 152 Tm (Ctrl+F + text    AVX2 search + n / N) Tj ET
+BT /F1 13 Tf 0.92 0.94 0.98 rg 1 0 0 1 68 128 Tm (q                Quit viewer) Tj ET
+BT /F1 11 Tf 0.56 0.72 0.96 rg 1 0 0 1 68 104 Tm (Keywords: ZPDF AVX2 Wayland) Tj ET
+BT /F1 12 Tf 0.35 0.40 0.50 rg 1 0 0 1 258 48 Tm (Page 1 / 3) Tj ET
+endstream
+endobj
+6 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 7 0 R >>
+endobj
+7 0 obj
+<< /Length 1207 >>
+stream
+0.97 0.97 0.99 rg 24 24 564 744 re f
+0.22 0.14 0.44 rg 24 686 564 82 re f
+0.72 0.38 0.96 rg 24 680 564 6 re f
+BT /F1 24 Tf 1 1 1 rg 1 0 0 1 48 724 Tm (VECTOR & SIMD SHOWCASE - PAGE 2) Tj ET
+BT /F1 13 Tf 0.86 0.80 1.0 rg 1 0 0 1 48 698 Tm (Non-Zero vs Even-Odd Winding, Concentric Holes, Cubic Paths) Tj ET
+0.16 0.44 0.88 rg 64 430 200 200 re 96 462 136 136 re f
+BT /F1 13 Tf 1 1 1 rg 1 0 0 1 98 525 Tm (NON-ZERO (f)) Tj ET
+0.86 0.24 0.36 rg 348 430 200 200 re 380 462 136 136 re f*
+BT /F1 13 Tf 0.55 0.10 0.20 rg 1 0 0 1 398 525 Tm (EVEN-ODD (f*)) Tj ET
+0.94 0.68 0.10 rg 164 360 m 224 180 l 68 290 l 260 290 l 104 180 l h f*
+0.48 0.30 0.02 RG 2 w 164 360 m 224 180 l 68 290 l 260 290 l 104 180 l h S
+BT /F1 13 Tf 0.30 0.20 0.04 rg 1 0 0 1 96 146 Tm (Star Even-Odd (f*)) Tj ET
+0.12 0.62 0.52 rg 448 360 m 508 180 l 352 290 l 544 290 l 388 180 l h f
+0.04 0.30 0.26 RG 2 w 448 360 m 508 180 l 352 290 l 544 290 l 388 180 l h S
+BT /F1 13 Tf 0.04 0.28 0.24 rg 1 0 0 1 384 146 Tm (Star Non-Zero (f)) Tj ET
+0.14 0.18 0.26 rg 48 76 516 48 re f
+BT /F1 13 Tf 0.90 0.95 1.0 rg 1 0 0 1 68 96 Tm (SIMD Kernels: AVX2 Blend + CMYK + Gray + Search) Tj ET
+BT /F1 12 Tf 0.35 0.40 0.50 rg 1 0 0 1 258 48 Tm (Page 2 / 3) Tj ET
+endstream
+endobj
+8 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 9 0 R >>
+endobj
+9 0 obj
+<< /Length 1466 >>
+stream
+0.96 0.99 0.97 rg 24 24 564 744 re f
+0.08 0.36 0.28 rg 24 686 564 82 re f
+0.22 0.82 0.58 rg 24 680 564 6 re f
+BT /F1 24 Tf 1 1 1 rg 1 0 0 1 48 724 Tm (SEARCH & JUMP TARGET - PAGE 3) Tj ET
+BT /F1 13 Tf 0.78 1.0 0.90 rg 1 0 0 1 48 698 Tm (Press g 1 Enter or Ctrl+F AVX2 to cycle matches) Tj ET
+0.88 0.22 0.22 rg 48 560 96 72 re f
+0.94 0.56 0.12 rg 152 560 96 72 re f
+0.94 0.82 0.12 rg 256 560 96 72 re f
+0.18 0.70 0.34 rg 360 560 96 72 re f
+0.16 0.46 0.88 rg 464 560 100 72 re f
+1 1 1 rg 48 260 516 260 re f
+0.16 0.52 0.40 RG 2 w 48 260 516 260 re S
+BT /F1 20 Tf 0.08 0.28 0.22 rg 1 0 0 1 76 472 Tm (PAGE 3 VERIFIED) Tj ET
+BT /F1 15 Tf 0.12 0.18 0.26 rg 1 0 0 1 76 424 Tm (Token 1: ZPDF) Tj ET
+BT /F1 15 Tf 0.12 0.18 0.26 rg 1 0 0 1 76 388 Tm (Token 2: AVX2) Tj ET
+BT /F1 15 Tf 0.12 0.18 0.26 rg 1 0 0 1 76 352 Tm (Token 3: Wayland) Tj ET
+BT /F1 13 Tf 0.26 0.34 0.40 rg 1 0 0 1 76 300 Tm (Native wl_shm double-buffered presentation) Tj ET
+0.16 0.46 0.88 RG 1.5 w
+48 100 m 306 220 l S
+74 100 m 306 220 l S
+100 100 m 306 220 l S
+126 100 m 306 220 l S
+152 100 m 306 220 l S
+178 100 m 306 220 l S
+204 100 m 306 220 l S
+230 100 m 306 220 l S
+256 100 m 306 220 l S
+282 100 m 306 220 l S
+308 100 m 306 220 l S
+334 100 m 306 220 l S
+360 100 m 306 220 l S
+386 100 m 306 220 l S
+412 100 m 306 220 l S
+438 100 m 306 220 l S
+464 100 m 306 220 l S
+490 100 m 306 220 l S
+516 100 m 306 220 l S
+542 100 m 306 220 l S
+BT /F1 12 Tf 0.35 0.40 0.50 rg 1 0 0 1 258 48 Tm (Page 3 / 3) Tj ET
+endstream
+endobj
+xref
+0 10
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000127 00000 n 
+0000000197 00000 n 
+0000000323 00000 n 
+0000002731 00000 n 
+0000002857 00000 n 
+0000004116 00000 n 
+0000004242 00000 n 
+trailer
+<< /Size 10 /Root 1 0 R >>
+startxref
+5760
+%%EOF
