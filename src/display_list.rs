@@ -205,6 +205,17 @@ impl Drop for AlignedF32Vec {
     }
 }
 
+impl Clone for AlignedF32Vec {
+    fn clone(&self) -> Self {
+        if self.len == 0 {
+            return Self::new();
+        }
+        let mut out = Self::with_capacity(self.len);
+        out.extend_from_slice(self.as_slice());
+        out
+    }
+}
+
 impl Default for AlignedF32Vec {
     #[inline]
     fn default() -> Self {
@@ -439,16 +450,34 @@ pub fn rgba_from_cmyk_f32(c: f32, m: f32, y: f32, k: f32, alpha: f32) -> u32 {
     )
 }
 
+/// Glyph flag: `glyph_id` is a raw TrueType/CFF/Type1 GID rather than a Unicode codepoint or CID.
+pub const GLYPH_FLAG_RAW_GID: u8 = 1;
+
+/// Glyph flag: glyph should be stroked/filled/clipped via direct vector outline path.
+pub const GLYPH_FLAG_DIRECT_VECTOR: u8 = 2;
+
 /// Structure-of-Arrays storage for positioned glyph draws.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct GlyphRunSoA {
     pub x: Vec<f32>,
     pub y: Vec<f32>,
     pub glyph_id: Vec<u32>,
+    pub char_codes: Vec<u32>,
     pub font_id: Vec<u16>,
     pub color: Vec<u32>,
     pub scale: Vec<f32>,
     pub clip_id: Vec<u32>,
+    pub matrices: Vec<[f32; 6]>,
+    pub render_modes: Vec<u8>,
+    pub stroke_colors: Vec<u32>,
+    pub line_widths: Vec<f32>,
+    pub dashes: Vec<DashSpec>,
+    pub dash_values: Vec<f32>,
+    pub blend_modes: Vec<BlendMode>,
+    pub smask_ids: Vec<u32>,
+    pub fill_patterns: Vec<u32>,
+    pub stroke_patterns: Vec<u32>,
+    pub flags: Vec<u8>,
 }
 
 impl GlyphRunSoA {
@@ -477,13 +506,102 @@ impl GlyphRunSoA {
         scale: f32,
         clip_id: u32,
     ) {
+        self.push_full(
+            x,
+            y,
+            glyph_id,
+            glyph_id,
+            font_id,
+            color,
+            scale,
+            clip_id,
+            [scale, 0.0, 0.0, scale, x, y],
+            0,
+            0,
+            1.0,
+            DashSpec::default(),
+            BlendMode::Normal,
+            0,
+            0,
+            0,
+            0,
+        );
+    }
+
+    /// Appends a single positioned glyph with full text rendering matrix, stroke/dash, blend, mask, pattern, and flags.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn push_full(
+        &mut self,
+        x: f32,
+        y: f32,
+        glyph_id: u32,
+        char_code: u32,
+        font_id: u16,
+        color: u32,
+        scale: f32,
+        clip_id: u32,
+        matrix: [f32; 6],
+        render_mode: u8,
+        stroke_color: u32,
+        line_width: f32,
+        dash: DashSpec,
+        blend_mode: BlendMode,
+        smask_id: u32,
+        fill_pattern: u32,
+        stroke_pattern: u32,
+        flags: u8,
+    ) {
         self.x.push(x);
         self.y.push(y);
         self.glyph_id.push(glyph_id);
+        self.char_codes.push(char_code);
         self.font_id.push(font_id);
         self.color.push(color);
         self.scale.push(scale);
         self.clip_id.push(clip_id);
+        self.matrices.push(matrix);
+        self.render_modes.push(render_mode);
+        self.stroke_colors.push(stroke_color);
+        self.line_widths.push(line_width);
+        self.dashes.push(dash);
+        self.blend_modes.push(blend_mode);
+        self.smask_ids.push(smask_id);
+        self.fill_patterns.push(fill_pattern);
+        self.stroke_patterns.push(stroke_pattern);
+        self.flags.push(flags);
+    }
+
+    /// Appends dash lengths into `dash_values` and returns the corresponding [`DashSpec`].
+    #[inline]
+    pub fn push_dash(&mut self, values: &[f32], phase: f32) -> DashSpec {
+        if values.is_empty() {
+            return DashSpec::default();
+        }
+        let Ok(offset) = u32::try_from(self.dash_values.len()) else {
+            return DashSpec::default();
+        };
+        let len = values.len().min(u16::MAX as usize);
+        self.dash_values.extend_from_slice(&values[..len]);
+        DashSpec {
+            offset,
+            len: len as u16,
+            phase,
+        }
+    }
+
+    /// Returns the dash array slice for glyph `idx`.
+    #[inline]
+    pub fn dash_slice(&self, idx: usize) -> &[f32] {
+        let Some(&d) = self.dashes.get(idx) else {
+            return &[];
+        };
+        if d.len == 0 {
+            return &[];
+        }
+        let s = d.offset as usize;
+        let e = s.saturating_add(d.len as usize);
+        self.dash_values.get(s..e).unwrap_or(&[])
     }
 
     /// Returns the number of stored glyphs.
@@ -503,10 +621,22 @@ impl GlyphRunSoA {
         self.x.clear();
         self.y.clear();
         self.glyph_id.clear();
+        self.char_codes.clear();
         self.font_id.clear();
         self.color.clear();
         self.scale.clear();
         self.clip_id.clear();
+        self.matrices.clear();
+        self.render_modes.clear();
+        self.stroke_colors.clear();
+        self.line_widths.clear();
+        self.dashes.clear();
+        self.dash_values.clear();
+        self.blend_modes.clear();
+        self.smask_ids.clear();
+        self.fill_patterns.clear();
+        self.stroke_patterns.clear();
+        self.flags.clear();
     }
 
     /// Reserves capacity for at least `additional` more glyphs in all arrays.
@@ -514,10 +644,21 @@ impl GlyphRunSoA {
         self.x.reserve(additional);
         self.y.reserve(additional);
         self.glyph_id.reserve(additional);
+        self.char_codes.reserve(additional);
         self.font_id.reserve(additional);
         self.color.reserve(additional);
         self.scale.reserve(additional);
         self.clip_id.reserve(additional);
+        self.matrices.reserve(additional);
+        self.render_modes.reserve(additional);
+        self.stroke_colors.reserve(additional);
+        self.line_widths.reserve(additional);
+        self.dashes.reserve(additional);
+        self.blend_modes.reserve(additional);
+        self.smask_ids.reserve(additional);
+        self.fill_patterns.reserve(additional);
+        self.stroke_patterns.reserve(additional);
+        self.flags.reserve(additional);
     }
 }
 
@@ -567,7 +708,7 @@ pub struct PathStyle {
     pub clip_id: u32,
 }
 
-/// PDF separable blend modes supported by the compositor (ISO 32000-1 §11.3.5).
+/// PDF separable and non-separable blend modes supported by the compositor (ISO 32000-1 §11.3.5).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BlendMode {
@@ -584,6 +725,10 @@ pub enum BlendMode {
     SoftLight = 9,
     Difference = 10,
     Exclusion = 11,
+    Hue = 12,
+    Saturation = 13,
+    Color = 14,
+    Luminosity = 15,
 }
 
 impl BlendMode {
@@ -603,6 +748,10 @@ impl BlendMode {
             b"SoftLight" => Some(Self::SoftLight),
             b"Difference" => Some(Self::Difference),
             b"Exclusion" => Some(Self::Exclusion),
+            b"Hue" => Some(Self::Hue),
+            b"Saturation" => Some(Self::Saturation),
+            b"Color" => Some(Self::Color),
+            b"Luminosity" => Some(Self::Luminosity),
             _ => None,
         }
     }
@@ -617,7 +766,7 @@ pub struct DashSpec {
 }
 
 /// Structure-of-Arrays storage for vector paths with 32-byte-aligned coordinates.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct PathSoA {
     pub verbs: Vec<u8>,
     pub coords: AlignedF32Vec,
@@ -626,6 +775,9 @@ pub struct PathSoA {
     pub dashes: Vec<DashSpec>,
     pub dash_values: Vec<f32>,
     pub bboxes: Vec<[f32; 4]>,
+    pub fill_patterns: Vec<u32>,
+    pub stroke_patterns: Vec<u32>,
+    pub smask_ids: Vec<u32>,
 }
 
 impl PathSoA {
@@ -644,10 +796,29 @@ impl PathSoA {
         dash: DashSpec,
         bbox: [f32; 4],
     ) {
+        self.push_style_full(style, blend_mode, dash, bbox, 0, 0, 0);
+    }
+
+    /// Appends a path style with blend mode, dash, bbox, fill/stroke pattern IDs, and soft-mask ID.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn push_style_full(
+        &mut self,
+        style: PathStyle,
+        blend_mode: BlendMode,
+        dash: DashSpec,
+        bbox: [f32; 4],
+        fill_pattern: u32,
+        stroke_pattern: u32,
+        smask_id: u32,
+    ) {
         self.styles.push(style);
         self.blend_modes.push(blend_mode);
         self.dashes.push(dash);
         self.bboxes.push(bbox);
+        self.fill_patterns.push(fill_pattern);
+        self.stroke_patterns.push(stroke_pattern);
+        self.smask_ids.push(smask_id);
     }
 
     /// Appends dash lengths into `dash_values` and returns the corresponding [`DashSpec`].
@@ -703,6 +874,24 @@ impl PathSoA {
         self.bboxes.get(idx).copied()
     }
 
+    /// Returns the 1-based fill pattern index for path `idx` (`0` = solid color).
+    #[inline]
+    pub fn fill_pattern(&self, idx: usize) -> u32 {
+        self.fill_patterns.get(idx).copied().unwrap_or(0)
+    }
+
+    /// Returns the 1-based stroke pattern index for path `idx` (`0` = solid color).
+    #[inline]
+    pub fn stroke_pattern(&self, idx: usize) -> u32 {
+        self.stroke_patterns.get(idx).copied().unwrap_or(0)
+    }
+
+    /// Returns the 1-based soft-mask index for path `idx` (`0` = none).
+    #[inline]
+    pub fn smask_id(&self, idx: usize) -> u32 {
+        self.smask_ids.get(idx).copied().unwrap_or(0)
+    }
+
     /// Returns the number of styled paths.
     #[inline]
     pub fn len(&self) -> usize {
@@ -727,7 +916,7 @@ impl PathSoA {
         self.styles.is_empty()
     }
 
-    /// Clears all verbs, coordinates, styles, blend modes, dashes, and bboxes while retaining capacity.
+    /// Clears all verbs, coordinates, styles, blend modes, dashes, bboxes, patterns, and masks while retaining capacity.
     pub fn clear(&mut self) {
         self.verbs.clear();
         self.coords.clear();
@@ -736,6 +925,9 @@ impl PathSoA {
         self.dashes.clear();
         self.dash_values.clear();
         self.bboxes.clear();
+        self.fill_patterns.clear();
+        self.stroke_patterns.clear();
+        self.smask_ids.clear();
     }
 }
 
@@ -762,7 +954,7 @@ pub struct StreamSpan {
 }
 
 /// Structure-of-Arrays storage for raster image blits.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ImageBlitSoA {
     pub dst_rects: Vec<[f32; 4]>,
     pub src_refs: Vec<StreamSpan>,
@@ -772,6 +964,7 @@ pub struct ImageBlitSoA {
     pub image_masks: Vec<u8>,
     pub mask_colors: Vec<u32>,
     pub decode_inverts: Vec<u8>,
+    pub smask_ids: Vec<u32>,
 }
 
 impl ImageBlitSoA {
@@ -784,7 +977,7 @@ impl ImageBlitSoA {
     /// Appends a raster image blit record with default clip/mask/decode metadata.
     #[inline]
     pub fn push(&mut self, dst_rect: [f32; 4], src_ref: StreamSpan, matrix: [f32; 6]) {
-        self.push_ex(
+        self.push_ex_masked(
             dst_rect,
             src_ref,
             matrix,
@@ -793,6 +986,7 @@ impl ImageBlitSoA {
             false,
             0,
             false,
+            0,
         );
     }
 
@@ -810,6 +1004,34 @@ impl ImageBlitSoA {
         mask_color: u32,
         decode_invert: bool,
     ) {
+        self.push_ex_masked(
+            dst_rect,
+            src_ref,
+            matrix,
+            clip_id,
+            blend_mode,
+            image_mask,
+            mask_color,
+            decode_invert,
+            0,
+        );
+    }
+
+    /// Appends a raster image blit record with explicit clip, blend mode, mask, decode flags, and soft-mask ID.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn push_ex_masked(
+        &mut self,
+        dst_rect: [f32; 4],
+        src_ref: StreamSpan,
+        matrix: [f32; 6],
+        clip_id: u32,
+        blend_mode: BlendMode,
+        image_mask: bool,
+        mask_color: u32,
+        decode_invert: bool,
+        smask_id: u32,
+    ) {
         self.dst_rects.push(dst_rect);
         self.src_refs.push(src_ref);
         self.matrices.push(matrix);
@@ -818,6 +1040,13 @@ impl ImageBlitSoA {
         self.image_masks.push(u8::from(image_mask));
         self.mask_colors.push(mask_color);
         self.decode_inverts.push(u8::from(decode_invert));
+        self.smask_ids.push(smask_id);
+    }
+
+    /// Returns the 1-based soft-mask index for image `idx` (`0` = none).
+    #[inline]
+    pub fn smask_id(&self, idx: usize) -> u32 {
+        self.smask_ids.get(idx).copied().unwrap_or(0)
     }
 
     /// Returns the number of stored image blits.
@@ -842,6 +1071,7 @@ impl ImageBlitSoA {
         self.image_masks.clear();
         self.mask_colors.clear();
         self.decode_inverts.clear();
+        self.smask_ids.clear();
     }
 }
 
@@ -858,7 +1088,7 @@ pub struct ClipNode {
 }
 
 /// Structure-of-Arrays storage for hierarchical clipping paths.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ClipSoA {
     pub verbs: Vec<u8>,
     pub coords: AlignedF32Vec,
@@ -1156,7 +1386,71 @@ pub struct ShadingFuncEntry {
     pub cs: ResolvedCs,
 }
 
-/// Geometry descriptor for Function-based (Type 1), Axial (Type 2), or Radial (Type 3) shading draws.
+/// Single triangle for Type 4/5/6/7 Gouraud/Coons/Tensor-product mesh shadings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshTri {
+    pub x: [f32; 3],
+    pub y: [f32; 3],
+    /// Packed color matching `DisplayList` RGBA8888 convention when `MeshDraw::use_lut` is `false`,
+    /// or Q16.16 LUT parameter `t` in `[0, 255 << 16]` (stored as `i32 as u32`) when `use_lut` is `true`.
+    pub c: [u32; 3],
+}
+
+/// Draw record referencing a contiguous slice of triangles in [`MeshSoA::tris`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshDraw {
+    pub tri_start: u32,
+    pub tri_count: u32,
+    pub lut_idx: u32,
+    pub use_lut: bool,
+    pub clip_id: u32,
+    pub smask_id: u32,
+    pub blend_mode: BlendMode,
+    pub alpha: f32,
+    pub bbox: [f32; 4],
+    pub background: Option<u32>,
+    pub mesh_bbox: Option<[f32; 4]>,
+}
+
+/// Structure-of-Arrays storage for triangulated mesh shadings (Types 4–7).
+#[derive(Clone, Debug, Default)]
+pub struct MeshSoA {
+    pub tris: Vec<MeshTri>,
+    pub draws: Vec<MeshDraw>,
+    pub luts: Vec<[u32; 256]>,
+}
+
+impl MeshSoA {
+    /// Creates an empty `MeshSoA`.
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends a mesh draw record and returns its draw index.
+    #[inline]
+    pub fn push_draw(&mut self, draw: MeshDraw) -> u32 {
+        let idx = u32::try_from(self.draws.len()).expect("MeshSoA draw count exceeds u32::MAX");
+        self.draws.push(draw);
+        idx
+    }
+
+    /// Clears all triangles, draws, and LUTs while retaining capacity.
+    pub fn clear(&mut self) {
+        self.tris.clear();
+        self.draws.clear();
+        self.luts.clear();
+    }
+
+    /// Returns `true` if no mesh draws are stored.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.draws.is_empty()
+    }
+}
+
+/// Geometry descriptor for Function-based (Type 1), Axial (Type 2), Radial (Type 3),
+/// or triangulated Mesh (Types 4–7) shading draws.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ShadingKind {
     FunctionBased {
@@ -1187,6 +1481,9 @@ pub enum ShadingKind {
         extend0: bool,
         extend1: bool,
     },
+    Mesh {
+        mesh_idx: u32,
+    },
 }
 
 /// Single painter's-order shading draw referencing a pre-baked 256-entry RGBA8888 LUT.
@@ -1198,10 +1495,12 @@ pub struct ShadingDraw {
     pub alpha: u8,
     pub bbox: Option<[f32; 4]>,
     pub lut_idx: u32,
+    pub background: Option<u32>,
+    pub smask_id: u32,
 }
 
 /// Structure-of-Arrays storage for compiled shadings and their 256-entry RGBA8888 LUTs.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ShadingSoA {
     pub draws: Vec<ShadingDraw>,
     pub luts: Vec<[u32; 256]>,
@@ -1231,6 +1530,62 @@ impl ShadingSoA {
     }
 }
 
+/// Bit flag set on `StreamSpan::obj_num` when the image lives in `DisplayList::inline_images`.
+pub const INLINE_IMAGE_OBJ_FLAG: u32 = 0x8000_0000;
+
+/// Pre-decoded RGBA8888 pixel buffer for PDF inline images (`BI` ... `ID` ... `EI`).
+#[derive(Debug, Clone)]
+pub struct InlineImageData {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u32>,
+}
+
+/// Compiled PDF tiling or shading pattern referenced by 1-based index from `PathSoA` / `GlyphRunSoA`.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum CompiledPattern {
+    Tiling {
+        bbox: [f32; 4],
+        x_step: f32,
+        y_step: f32,
+        matrix: Matrix2D,
+        paint_type: u8,
+        tiling_type: u8,
+        cell_dl: Box<DisplayList>,
+    },
+    Shading {
+        matrix: Matrix2D,
+        draw: ShadingDraw,
+        lut: [u32; 256],
+        func_entry: Option<ShadingFuncEntry>,
+    },
+}
+
+/// Transparency group parameters for `DrawKind::BeginGroup` / `DrawKind::EndGroup`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroupSpec {
+    pub isolated: bool,
+    pub knockout: bool,
+    pub is_cmyk: bool,
+    pub alpha: u8,
+    pub blend_mode: BlendMode,
+    pub clip_id: u32,
+    pub smask_id: u32,
+    pub bbox: Option<[f32; 4]>,
+}
+
+/// Soft-mask specification referencing a pre-compiled group display list.
+#[derive(Debug, Clone)]
+pub struct SoftMaskSpec {
+    pub luminosity: bool,
+    pub is_cmyk: bool,
+    pub backdrop: [f32; 3],
+    pub transfer_fn: Option<crate::pdf::function::PdfFunction>,
+    pub group_dl: Box<DisplayList>,
+    pub bbox: Option<[f32; 4]>,
+}
+
 /// Primitive category for a painter's-order [`DrawBatch`].
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1239,6 +1594,8 @@ pub enum DrawKind {
     GlyphRun = 1,
     Image = 2,
     Shading = 3,
+    BeginGroup = 4,
+    EndGroup = 5,
 }
 
 /// Contiguous range `[start, start + count)` of primitives in painter's order.
@@ -1259,18 +1616,30 @@ pub struct FontEntry {
     pub name: [u8; MAX_FONT_NAME_LEN],
     pub name_len: u8,
     pub obj_ref: Option<ObjRef>,
+    pub base_font: [u8; MAX_FONT_NAME_LEN],
+    pub base_font_len: u8,
 }
 
 impl FontEntry {
     /// Creates a `FontEntry`, truncating `name` to [`MAX_FONT_NAME_LEN`] bytes if longer.
     pub fn new(name: &[u8], obj_ref: Option<ObjRef>) -> Self {
+        Self::new_with_base(name, obj_ref, &[])
+    }
+
+    /// Creates a `FontEntry` with an optional inline `/BaseFont` name for fallback lookup.
+    pub fn new_with_base(name: &[u8], obj_ref: Option<ObjRef>, base_font: &[u8]) -> Self {
         let copy_len = name.len().min(MAX_FONT_NAME_LEN);
         let mut buf = [0u8; MAX_FONT_NAME_LEN];
         buf[..copy_len].copy_from_slice(&name[..copy_len]);
+        let bf_len = base_font.len().min(MAX_FONT_NAME_LEN);
+        let mut bf_buf = [0u8; MAX_FONT_NAME_LEN];
+        bf_buf[..bf_len].copy_from_slice(&base_font[..bf_len]);
         Self {
             name: buf,
             name_len: copy_len as u8,
             obj_ref,
+            base_font: bf_buf,
+            base_font_len: bf_len as u8,
         }
     }
 
@@ -1280,12 +1649,19 @@ impl FontEntry {
         let len = usize::from(self.name_len).min(MAX_FONT_NAME_LEN);
         &self.name[..len]
     }
+
+    /// Returns the valid prefix of the inline `/BaseFont` name buffer (empty if unset).
+    #[inline]
+    pub fn base_font_bytes(&self) -> &[u8] {
+        let len = usize::from(self.base_font_len).min(MAX_FONT_NAME_LEN);
+        &self.base_font[..len]
+    }
 }
 
 const DEFAULT_PAGE_BOX: [f32; 4] = [0.0, 0.0, 612.0, 792.0];
 
 /// Compiled page display list holding SoA geometry, text, images, and Z-order batches.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DisplayList {
     pub media_box: [f32; 4],
     pub crop_box: [f32; 4],
@@ -1296,7 +1672,12 @@ pub struct DisplayList {
     pub images: ImageBlitSoA,
     pub clips: ClipSoA,
     pub shadings: ShadingSoA,
+    pub meshes: MeshSoA,
     pub shading_funcs: Vec<ShadingFuncEntry>,
+    pub patterns: Vec<CompiledPattern>,
+    pub groups: Vec<GroupSpec>,
+    pub soft_masks: Vec<SoftMaskSpec>,
+    pub inline_images: Vec<InlineImageData>,
     pub batches: Vec<DrawBatch>,
     pub fonts: Vec<FontEntry>,
 }
@@ -1314,7 +1695,12 @@ impl DisplayList {
             images: ImageBlitSoA::new(),
             clips: ClipSoA::new(),
             shadings: ShadingSoA::new(),
+            meshes: MeshSoA::new(),
             shading_funcs: Vec::new(),
+            patterns: Vec::new(),
+            groups: Vec::new(),
+            soft_masks: Vec::new(),
+            inline_images: Vec::new(),
             batches: Vec::new(),
             fonts: Vec::new(),
         }
@@ -1331,7 +1717,12 @@ impl DisplayList {
         self.images.clear();
         self.clips.clear();
         self.shadings.clear();
+        self.meshes.clear();
         self.shading_funcs.clear();
+        self.patterns.clear();
+        self.groups.clear();
+        self.soft_masks.clear();
+        self.inline_images.clear();
         self.batches.clear();
         self.fonts.clear();
     }
@@ -1354,17 +1745,33 @@ impl DisplayList {
 
     /// Interns a font entry by truncated name and optional indirect reference, returning its `u16` ID.
     pub fn intern_font(&mut self, name: &[u8], obj_ref: Option<ObjRef>) -> u16 {
+        self.intern_font_with_base(name, obj_ref, &[])
+    }
+
+    /// Interns a font entry with optional inline `/BaseFont` name, returning its `u16` ID.
+    pub fn intern_font_with_base(
+        &mut self,
+        name: &[u8],
+        obj_ref: Option<ObjRef>,
+        base_font: &[u8],
+    ) -> u16 {
         let truncated_len = name.len().min(MAX_FONT_NAME_LEN);
         let truncated = &name[..truncated_len];
+        let bf_len = base_font.len().min(MAX_FONT_NAME_LEN);
+        let bf = &base_font[..bf_len];
 
         for (idx, entry) in self.fonts.iter().enumerate() {
-            if entry.name_bytes() == truncated && (entry.obj_ref == obj_ref || obj_ref.is_none()) {
+            if entry.name_bytes() == truncated
+                && (entry.obj_ref == obj_ref || (obj_ref.is_none() && bf.is_empty()))
+                && (bf.is_empty() || entry.base_font_bytes() == bf)
+            {
                 return u16::try_from(idx).unwrap_or(u16::MAX);
             }
         }
 
         if let Ok(id) = u16::try_from(self.fonts.len()) {
-            self.fonts.push(FontEntry::new(truncated, obj_ref));
+            self.fonts
+                .push(FontEntry::new_with_base(truncated, obj_ref, bf));
             id
         } else {
             u16::MAX
@@ -1622,5 +2029,219 @@ mod tests {
         assert_eq!(dl.paths.coords.capacity(), coord_cap);
         assert_eq!(dl.batches.capacity(), batch_cap);
         assert_eq!(dl.fonts.capacity(), font_cap);
+    }
+
+    #[test]
+    fn non_separable_blend_modes_and_stage1_soa_extensions() {
+        assert_eq!(BlendMode::from_pdf_name(b"Hue"), Some(BlendMode::Hue));
+        assert_eq!(
+            BlendMode::from_pdf_name(b"Saturation"),
+            Some(BlendMode::Saturation)
+        );
+        assert_eq!(BlendMode::from_pdf_name(b"Color"), Some(BlendMode::Color));
+        assert_eq!(
+            BlendMode::from_pdf_name(b"Luminosity"),
+            Some(BlendMode::Luminosity)
+        );
+        assert_eq!(BlendMode::Hue as u8, 12);
+        assert_eq!(BlendMode::Saturation as u8, 13);
+        assert_eq!(BlendMode::Color as u8, 14);
+        assert_eq!(BlendMode::Luminosity as u8, 15);
+
+        let mut v = AlignedF32Vec::new();
+        v.extend_from_slice(&[1.0, 2.0, 3.0]);
+        let vc = v.clone();
+        assert_eq!(v, vc);
+        assert_eq!((vc.as_ptr() as usize) % AVX2_ALIGN, 0);
+
+        let mut dl = DisplayList::new();
+        let style = PathStyle {
+            verb_start: 0,
+            verb_count: 0,
+            coord_start: 0,
+            fill_color: COLOR_BLACK,
+            stroke_color: COLOR_WHITE,
+            line_width: 1.0,
+            miter_limit: 10.0,
+            line_cap: 0,
+            line_join: 0,
+            paint_mode: PaintMode::Fill,
+            fill_rule: FillRule::NonZero,
+            clip_id: 0,
+        };
+        dl.paths
+            .push_style_ex(style, BlendMode::Normal, DashSpec::default(), [0.0; 4]);
+        dl.paths.push_style_full(
+            style,
+            BlendMode::Luminosity,
+            DashSpec::default(),
+            [0.0, 0.0, 10.0, 10.0],
+            2,
+            3,
+            4,
+        );
+        assert_eq!(dl.paths.fill_pattern(0), 0);
+        assert_eq!(dl.paths.stroke_pattern(0), 0);
+        assert_eq!(dl.paths.smask_id(0), 0);
+        assert_eq!(dl.paths.fill_pattern(1), 2);
+        assert_eq!(dl.paths.stroke_pattern(1), 3);
+        assert_eq!(dl.paths.smask_id(1), 4);
+
+        let gd = dl.glyphs.push_dash(&[4.0, 2.0], 1.0);
+        dl.glyphs.push_full(
+            10.0,
+            20.0,
+            7,
+            b'A' as u32,
+            0,
+            COLOR_BLACK,
+            12.0,
+            0,
+            [12.0, 0.0, 0.0, 12.0, 10.0, 20.0],
+            2,
+            COLOR_WHITE,
+            0.5,
+            gd,
+            BlendMode::Color,
+            5,
+            1,
+            2,
+            GLYPH_FLAG_RAW_GID | GLYPH_FLAG_DIRECT_VECTOR,
+        );
+        assert_eq!(dl.glyphs.dash_slice(0), &[4.0, 2.0]);
+        assert_eq!(dl.glyphs.render_modes[0], 2);
+        assert_eq!(dl.glyphs.flags[0], 3);
+
+        dl.images.push_ex_masked(
+            [0.0, 0.0, 4.0, 4.0],
+            StreamSpan {
+                obj_num: INLINE_IMAGE_OBJ_FLAG,
+                span: Span::new(0, 0),
+                width: 1,
+                height: 1,
+                bits_per_component: 8,
+                color_space: ImageColorSpace::DeviceRgb,
+            },
+            Matrix2D::IDENTITY.to_array(),
+            0,
+            BlendMode::Normal,
+            false,
+            0,
+            false,
+            6,
+        );
+        assert_eq!(dl.images.smask_id(0), 6);
+
+        dl.patterns.push(CompiledPattern::Tiling {
+            bbox: [0.0, 0.0, 10.0, 10.0],
+            x_step: 10.0,
+            y_step: 10.0,
+            matrix: Matrix2D::IDENTITY,
+            paint_type: 1,
+            tiling_type: 1,
+            cell_dl: Box::new(DisplayList::new()),
+        });
+        dl.groups.push(GroupSpec {
+            isolated: true,
+            knockout: false,
+            is_cmyk: false,
+            alpha: 255,
+            blend_mode: BlendMode::Normal,
+            clip_id: 0,
+            smask_id: 0,
+            bbox: None,
+        });
+        dl.soft_masks.push(SoftMaskSpec {
+            luminosity: true,
+            is_cmyk: false,
+            backdrop: [0.0; 3],
+            transfer_fn: None,
+            group_dl: Box::new(DisplayList::new()),
+            bbox: None,
+        });
+        dl.inline_images.push(InlineImageData {
+            width: 1,
+            height: 1,
+            pixels: vec![COLOR_BLACK],
+        });
+        dl.push_batch(DrawKind::BeginGroup, 0, 1);
+        dl.push_batch(DrawKind::EndGroup, 0, 1);
+
+        let dl_clone = dl.clone();
+        assert_eq!(dl_clone.patterns.len(), 1);
+        assert_eq!(dl_clone.groups.len(), 1);
+        assert_eq!(dl_clone.soft_masks.len(), 1);
+        assert_eq!(dl_clone.inline_images.len(), 1);
+
+        dl.clear();
+        assert!(dl.patterns.is_empty());
+        assert!(dl.groups.is_empty());
+        assert!(dl.soft_masks.is_empty());
+        assert!(dl.inline_images.is_empty());
+        assert!(dl.paths.fill_patterns.is_empty());
+        assert!(dl.paths.stroke_patterns.is_empty());
+        assert!(dl.paths.smask_ids.is_empty());
+        assert!(dl.images.smask_ids.is_empty());
+        assert!(dl.glyphs.matrices.is_empty());
+        assert!(dl.glyphs.dash_values.is_empty());
+    }
+
+    #[test]
+    fn mesh_soa_push_clear_and_shading_kind() {
+        let mut meshes = MeshSoA::new();
+        assert!(meshes.is_empty());
+        assert!(meshes.tris.is_empty());
+        assert!(meshes.luts.is_empty());
+
+        meshes.tris.push(MeshTri {
+            x: [0.0, 10.0, 0.0],
+            y: [0.0, 0.0, 10.0],
+            c: [
+                rgba8(255, 0, 0, 255),
+                rgba8(0, 255, 0, 255),
+                rgba8(0, 0, 255, 255),
+            ],
+        });
+        meshes.luts.push([COLOR_BLACK; 256]);
+        let draw = MeshDraw {
+            tri_start: 0,
+            tri_count: 1,
+            lut_idx: 0,
+            use_lut: false,
+            clip_id: 2,
+            smask_id: 3,
+            blend_mode: BlendMode::Multiply,
+            alpha: 0.75,
+            bbox: [0.0, 0.0, 10.0, 10.0],
+            background: Some(COLOR_WHITE),
+            mesh_bbox: Some([0.0, 0.0, 10.0, 10.0]),
+        };
+        let idx = meshes.push_draw(draw);
+        assert_eq!(idx, 0);
+        assert!(!meshes.is_empty());
+        assert_eq!(meshes.draws[0], draw);
+        assert_eq!(meshes.tris.len(), 1);
+        assert_eq!(meshes.luts.len(), 1);
+
+        let kind = ShadingKind::Mesh { mesh_idx: idx };
+        assert_eq!(kind, ShadingKind::Mesh { mesh_idx: 0 });
+
+        let mut dl = DisplayList::new();
+        assert!(dl.meshes.is_empty());
+        dl.meshes = meshes;
+        assert!(!dl.meshes.is_empty());
+
+        let tris_cap = dl.meshes.tris.capacity();
+        let draws_cap = dl.meshes.draws.capacity();
+        let luts_cap = dl.meshes.luts.capacity();
+
+        dl.clear();
+        assert!(dl.meshes.is_empty());
+        assert!(dl.meshes.tris.is_empty());
+        assert!(dl.meshes.draws.is_empty());
+        assert!(dl.meshes.luts.is_empty());
+        assert_eq!(dl.meshes.tris.capacity(), tris_cap);
+        assert_eq!(dl.meshes.draws.capacity(), draws_cap);
+        assert_eq!(dl.meshes.luts.capacity(), luts_cap);
     }
 }

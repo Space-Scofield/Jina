@@ -998,13 +998,22 @@ fn decode_predictor_in_place(buf: &mut Vec<u8>, params: PredictorParams) -> Resu
     match params.predictor {
         1 => Ok(()),
         2 => {
-            if params.columns == 0 || params.colors == 0 || params.bits_per_component != 8 {
+            if params.columns == 0
+                || params.colors == 0
+                || !matches!(params.bits_per_component, 1 | 2 | 4 | 8 | 16)
+            {
                 return Err(PdfError::UnsupportedPredictor);
             }
-            let row_bytes = params
+            let bpc = params.bits_per_component;
+            let colors = params.colors;
+            let samples_per_row = params
                 .columns
-                .checked_mul(params.colors)
+                .checked_mul(colors)
                 .ok_or(PdfError::UnsupportedPredictor)?;
+            let bits_per_row = samples_per_row
+                .checked_mul(bpc)
+                .ok_or(PdfError::UnsupportedPredictor)?;
+            let row_bytes = bits_per_row.div_ceil(8);
             if buf.is_empty() {
                 return Ok(());
             }
@@ -1013,10 +1022,61 @@ fn decode_predictor_in_place(buf: &mut Vec<u8>, params: PredictorParams) -> Resu
                     "tiff predictor input length mismatch",
                 ));
             }
-            for row in buf.chunks_exact_mut(row_bytes) {
-                for i in params.colors..row_bytes {
-                    row[i] = row[i].wrapping_add(row[i - params.colors]);
+            match bpc {
+                8 => {
+                    for row in buf.chunks_exact_mut(row_bytes) {
+                        for i in colors..row_bytes {
+                            row[i] = row[i].wrapping_add(row[i - colors]);
+                        }
+                    }
                 }
+                16 => {
+                    for row in buf.chunks_exact_mut(row_bytes) {
+                        for s in colors..samples_per_row {
+                            let idx = s * 2;
+                            let prev_idx = (s - colors) * 2;
+                            let cur = u16::from_be_bytes([row[idx], row[idx + 1]]);
+                            let prev = u16::from_be_bytes([row[prev_idx], row[prev_idx + 1]]);
+                            let sum = cur.wrapping_add(prev).to_be_bytes();
+                            row[idx] = sum[0];
+                            row[idx + 1] = sum[1];
+                        }
+                    }
+                }
+                1 | 2 | 4 => {
+                    let mask = ((1u16 << bpc) - 1) as u8;
+                    let samples_per_byte = 8 / bpc;
+                    let mut prev_stack = [0u8; 16];
+                    let mut prev_heap = Vec::new();
+                    let prev: &mut [u8] = if colors <= prev_stack.len() {
+                        &mut prev_stack[..colors]
+                    } else {
+                        prev_heap.resize(colors, 0);
+                        &mut prev_heap[..]
+                    };
+                    for row in buf.chunks_exact_mut(row_bytes) {
+                        prev.fill(0);
+                        let mut sample_idx = 0usize;
+                        for byte in row.iter_mut() {
+                            let src = *byte;
+                            let mut dst = 0u8;
+                            for slot in 0..samples_per_byte {
+                                if sample_idx >= samples_per_row {
+                                    break;
+                                }
+                                let shift = 8 - bpc * (slot + 1);
+                                let val = (src >> shift) & mask;
+                                let c = sample_idx % colors;
+                                let sum = val.wrapping_add(prev[c]) & mask;
+                                prev[c] = sum;
+                                dst |= sum << shift;
+                                sample_idx += 1;
+                            }
+                            *byte = dst;
+                        }
+                    }
+                }
+                _ => return Err(PdfError::UnsupportedPredictor),
             }
             Ok(())
         }
@@ -1630,6 +1690,11 @@ impl<'a> CcittBitReader<'a> {
     }
 
     #[inline]
+    fn bytes_consumed(&self) -> usize {
+        self.pos.saturating_sub((self.bits / 8) as usize)
+    }
+
+    #[inline]
     fn is_at_eof_or_zero_pad(&mut self) -> bool {
         self.refill();
         self.bits == 0
@@ -2096,13 +2161,15 @@ fn decode_ccitt_g4_2d(
     Ok(out)
 }
 
-/// Decodes a `/CCITTFaxDecode` PDF stream (ITU-T T.4 Group 3 1D `k == 0` and T.6 Group 4 2D `k < 0`).
+/// Decodes a `/CCITTFaxDecode` PDF stream (ITU-T T.4 Group 3 1D `k == 0` and T.6 Group 4 2D `k < 0`),
+/// returning `(decoded_bytes, bytes_consumed)` where `bytes_consumed` is the byte offset in `input`
+/// immediately after the decoded rows / EOFB / end-of-data.
 #[inline(never)]
-pub fn decode_ccitt_fax(
+pub fn decode_ccitt_with_consumed(
     input: &[u8],
     params: CcittParams,
     max_output: usize,
-) -> Result<Vec<u8>, PdfError> {
+) -> Result<(Vec<u8>, usize), PdfError> {
     if params.columns == 0 {
         return Err(PdfError::FilterError("invalid ccitt columns"));
     }
@@ -2124,11 +2191,22 @@ pub fn decode_ccitt_fax(
     }
 
     let mut reader = CcittBitReader::new(input);
-    if params.k == 0 {
-        decode_ccitt_g3_1d(&mut reader, params, row_bytes, max_output)
+    let out = if params.k == 0 {
+        decode_ccitt_g3_1d(&mut reader, params, row_bytes, max_output)?
     } else {
-        decode_ccitt_g4_2d(&mut reader, params, row_bytes, max_output)
-    }
+        decode_ccitt_g4_2d(&mut reader, params, row_bytes, max_output)?
+    };
+    Ok((out, reader.bytes_consumed()))
+}
+
+/// Decodes a `/CCITTFaxDecode` PDF stream (ITU-T T.4 Group 3 1D `k == 0` and T.6 Group 4 2D `k < 0`).
+#[inline(never)]
+pub fn decode_ccitt_fax(
+    input: &[u8],
+    params: CcittParams,
+    max_output: usize,
+) -> Result<Vec<u8>, PdfError> {
+    decode_ccitt_with_consumed(input, params, max_output).map(|(out, _)| out)
 }
 
 /// Decodes an ISO 32000-1 §7.4.4 `/LZWDecode` stream (MSB-first 9..=12-bit variable codes).
@@ -3133,5 +3211,176 @@ mod tests {
             decode_ccitt_fax(&too_many_zeros, params, 1024),
             Err(PdfError::FilterError("excessive ccitt fill zeros"))
         );
+    }
+
+    #[test]
+    fn test_tiff_predictor_2_bpc_1_2_4_16() {
+        // bpc = 1, 1 color, 10 columns (row_bytes = 2)
+        // Row 0: [1,0,1,1,0,0,1,0, 1,0] -> packed [0b10110010, 0b10000000]
+        let orig1 = vec![0b1011_0010u8, 0b1000_0000];
+        // Horizontal differencing mod 2 (XOR): [1,1,1,0,1,0,1,1, 1,1]
+        let enc1 = vec![0b1110_1011u8, 0b1100_0000];
+        let dec1 = decode_predictor(
+            &enc1,
+            PredictorParams {
+                predictor: 2,
+                columns: 10,
+                colors: 1,
+                bits_per_component: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(dec1, orig1);
+
+        // bpc = 2, 1 color, 4 columns (row_bytes = 1)
+        // Samples: [1, 3, 2, 0] -> diffs mod 4: [1, 2, 3, 2]
+        let orig2 = vec![(1 << 6) | (3 << 4) | (2 << 2)];
+        let enc2 = vec![(1 << 6) | (2 << 4) | (3 << 2) | 2];
+        let dec2 = decode_predictor(
+            &enc2,
+            PredictorParams {
+                predictor: 2,
+                columns: 4,
+                colors: 1,
+                bits_per_component: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(dec2, orig2);
+
+        // bpc = 4, 3 colors (RGB), 2 columns (6 samples = 3 bytes)
+        // Pixel 0: (5, 10, 15), Pixel 1: (3, 12, 2)
+        // Diffs mod 16: (5, 10, 15), (14, 2, 3)
+        let orig4 = vec![0x5A, 0xF3, 0xC2];
+        let enc4 = vec![0x5A, 0xFE, 0x23];
+        let dec4 = decode_predictor(
+            &enc4,
+            PredictorParams {
+                predictor: 2,
+                columns: 2,
+                colors: 3,
+                bits_per_component: 4,
+            },
+        )
+        .unwrap();
+        assert_eq!(dec4, orig4);
+
+        // bpc = 16, 2 colors, 2 columns (row_bytes = 8)
+        // Sample values: [1000, 50000, 500, 1000]
+        // Diffs mod 65536: [1000, 50000, 65036, 16536]
+        let orig16 = [1000u16, 50000, 500, 1000]
+            .into_iter()
+            .flat_map(|v| v.to_be_bytes())
+            .collect::<Vec<_>>();
+        let enc16 = [
+            1000u16,
+            50000,
+            500u16.wrapping_sub(1000),
+            1000u16.wrapping_sub(50000),
+        ]
+        .into_iter()
+        .flat_map(|v| v.to_be_bytes())
+        .collect::<Vec<_>>();
+        let dec16 = decode_predictor(
+            &enc16,
+            PredictorParams {
+                predictor: 2,
+                columns: 2,
+                colors: 2,
+                bits_per_component: 16,
+            },
+        )
+        .unwrap();
+        assert_eq!(dec16, orig16);
+    }
+
+    #[test]
+    fn test_png_predictors_bpc_1_4_16() {
+        // bpc = 1, 1 color, 16 columns (row_bytes = 2, bpp = 1)
+        let r0 = [0xAAu8, 0x55];
+        let r1 = [0xF0u8, 0x0F];
+        let enc1 = vec![
+            1,
+            r0[0],
+            r0[1].wrapping_sub(r0[0]),
+            2,
+            r1[0].wrapping_sub(r0[0]),
+            r1[1].wrapping_sub(r0[1]),
+        ];
+        let dec1 = decode_predictor(
+            &enc1,
+            PredictorParams {
+                predictor: 15,
+                columns: 16,
+                colors: 1,
+                bits_per_component: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(dec1, vec![0xAA, 0x55, 0xF0, 0x0F]);
+
+        // bpc = 4, 3 colors, 2 columns (bits_per_pixel = 12, bpp = 2, row_bytes = 3)
+        let r0 = [0x12u8, 0x34, 0x56];
+        let enc4 = vec![1, r0[0], r0[1], r0[2].wrapping_sub(r0[0])];
+        let dec4 = decode_predictor(
+            &enc4,
+            PredictorParams {
+                predictor: 11,
+                columns: 2,
+                colors: 3,
+                bits_per_component: 4,
+            },
+        )
+        .unwrap();
+        assert_eq!(dec4, r0);
+
+        // bpc = 16, 1 color, 3 columns (bits_per_pixel = 16, bpp = 2, row_bytes = 6)
+        let r0 = [0x01u8, 0x02, 0x03, 0x04, 0x05, 0x06];
+        let enc16 = vec![
+            1,
+            r0[0],
+            r0[1],
+            r0[2].wrapping_sub(r0[0]),
+            r0[3].wrapping_sub(r0[1]),
+            r0[4].wrapping_sub(r0[2]),
+            r0[5].wrapping_sub(r0[3]),
+        ];
+        let dec16 = decode_predictor(
+            &enc16,
+            PredictorParams {
+                predictor: 11,
+                columns: 3,
+                colors: 1,
+                bits_per_component: 16,
+            },
+        )
+        .unwrap();
+        assert_eq!(dec16, r0);
+    }
+
+    #[test]
+    fn test_decode_ccitt_with_consumed_trailing_ei() {
+        // Encode 2 rows of 16 columns (G3 1D, EndOfBlock false) followed by " EI trailing".
+        let mut w = MsbBitWriter::new();
+        w.push_white_run(8);
+        w.push_black_run(8);
+        w.push_white_run(16);
+        let mut stream = w.finish();
+        let expected_consumed = stream.len();
+        stream.extend_from_slice(b" EI trailing garbage");
+
+        let params = CcittParams {
+            k: 0,
+            end_of_line: false,
+            encoded_byte_align: false,
+            columns: 16,
+            rows: 2,
+            end_of_block: false,
+            black_is_1: true,
+        };
+        let (decoded, consumed) = decode_ccitt_with_consumed(&stream, params, 1024).unwrap();
+        assert_eq!(decoded, vec![0x00, 0xFF, 0x00, 0x00]);
+        assert_eq!(consumed, expected_consumed);
+        assert_eq!(&stream[consumed..consumed + 4], b" EI ");
     }
 }

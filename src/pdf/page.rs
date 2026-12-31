@@ -22,6 +22,8 @@ pub struct PageResources<'a> {
     pub ext_gstates: Option<(&'a [DictEntry<'a>], &'a [u8])>,
     pub color_spaces: Option<(&'a [DictEntry<'a>], &'a [u8])>,
     pub shadings: Option<(&'a [DictEntry<'a>], &'a [u8])>,
+    pub patterns: Option<(&'a [DictEntry<'a>], &'a [u8])>,
+    pub properties: Option<(&'a [DictEntry<'a>], &'a [u8])>,
 }
 
 impl<'a> PageResources<'a> {
@@ -47,6 +49,8 @@ impl<'a> PageResources<'a> {
         let ext_gstates = resolve_subdict(doc, entries, resolved.backing, b"ExtGState", arena)?;
         let color_spaces = resolve_subdict(doc, entries, resolved.backing, b"ColorSpace", arena)?;
         let shadings = resolve_subdict(doc, entries, resolved.backing, b"Shading", arena)?;
+        let patterns = resolve_subdict(doc, entries, resolved.backing, b"Pattern", arena)?;
+        let properties = resolve_subdict(doc, entries, resolved.backing, b"Properties", arena)?;
 
         Ok(Self {
             fonts,
@@ -54,6 +58,8 @@ impl<'a> PageResources<'a> {
             ext_gstates,
             color_spaces,
             shadings,
+            patterns,
+            properties,
         })
     }
 
@@ -100,6 +106,18 @@ impl<'a> PageResources<'a> {
         Self::lookup_in(self.shadings, name)
     }
 
+    /// Looks up a `/Pattern` entry by name.
+    #[inline]
+    pub fn lookup_pattern_obj(&self, name: &[u8]) -> Option<(PdfObj<'a>, &'a [u8])> {
+        Self::lookup_in(self.patterns, name)
+    }
+
+    /// Looks up a `/Properties` entry by name.
+    #[inline]
+    pub fn lookup_properties_obj(&self, name: &[u8]) -> Option<(PdfObj<'a>, &'a [u8])> {
+        Self::lookup_in(self.properties, name)
+    }
+
     #[inline]
     fn lookup_in(
         subdict: Option<(&'a [DictEntry<'a>], &'a [u8])>,
@@ -122,6 +140,7 @@ pub struct PageInfo<'a> {
     pub user_unit: f32,
     pub resources: PageResources<'a>,
     pub contents: Option<(PdfObj<'a>, &'a [u8])>,
+    pub annots: Option<(PdfObj<'a>, &'a [u8])>,
 }
 
 /// Flat single-pass entry describing a leaf PDF page and its inherited page-tree attributes.
@@ -571,6 +590,8 @@ where
     let resources = inherited.resources.unwrap_or_default();
     let contents = PdfObj::dict_get_raw(kid_entries, kid_res.backing, b"Contents")
         .map(|obj| (obj, kid_res.backing));
+    let annots = PdfObj::dict_get_raw(kid_entries, kid_res.backing, b"Annots")
+        .map(|obj| (obj, kid_res.backing));
 
     Ok(PageInfo {
         page_index: slot.page_index,
@@ -581,6 +602,7 @@ where
         user_unit,
         resources,
         contents,
+        annots,
     })
 }
 
@@ -694,6 +716,8 @@ where
                         let contents =
                             PdfObj::dict_get_raw(kid_entries, kid_res.backing, b"Contents")
                                 .map(|obj| (obj, kid_res.backing));
+                        let annots = PdfObj::dict_get_raw(kid_entries, kid_res.backing, b"Annots")
+                            .map(|obj| (obj, kid_res.backing));
 
                         return Ok(PageInfo {
                             page_index,
@@ -704,6 +728,7 @@ where
                             user_unit,
                             resources,
                             contents,
+                            annots,
                         });
                     }
                     remaining -= 1;
@@ -1288,5 +1313,60 @@ mod tests {
             collect_page_table(&c_doc, &mut arena).unwrap_err(),
             PdfError::InvalidPageTree
         );
+    }
+
+    #[test]
+    fn test_patterns_properties_and_annots_resolution() {
+        let pdf = build_traditional_pdf(
+            &[
+                (1, 0, b"<< /Type /Catalog /Pages 2 0 R >>"),
+                (
+                    2,
+                    0,
+                    b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 612 792] >>",
+                ),
+                (
+                    3,
+                    0,
+                    b"<< /Type /Page /Parent 2 0 R /Resources << /Pattern << /P1 4 0 R >> /Properties << /MC0 5 0 R >> >> /Annots [6 0 R] >>",
+                ),
+                (4, 0, b"<< /Type /Pattern /PatternType 1 >>"),
+                (5, 0, b"<< /Type /OCG /Name (Layer1) >>"),
+                (6, 0, b"<< /Type /Annot /Subtype /Highlight >>"),
+            ],
+            1,
+        );
+
+        let xref = XRefTable::parse(&pdf).unwrap();
+        let mut arena = PageArena::new(64 * 1024).unwrap();
+        let doc = PdfDoc::new(&pdf, &xref);
+
+        let page = resolve_page(&doc, 0, &arena).unwrap();
+        assert_eq!(
+            page.resources
+                .lookup_pattern_obj(b"P1")
+                .and_then(|(o, _)| o.as_ref()),
+            Some(ObjRef {
+                num: 4,
+                generation: 0
+            })
+        );
+        assert_eq!(
+            page.resources
+                .lookup_properties_obj(b"MC0")
+                .and_then(|(o, _)| o.as_ref()),
+            Some(ObjRef {
+                num: 5,
+                generation: 0
+            })
+        );
+        assert!(page.annots.is_some());
+
+        let table = collect_page_table(&doc, &mut arena).unwrap();
+        arena.reset();
+        let slot_page = resolve_page_slot(&doc, &table[0], &arena).unwrap();
+        assert!(slot_page.annots.is_some());
+        assert!(slot_page.resources.lookup_pattern_obj(b"P1").is_some());
+        assert!(slot_page.resources.lookup_properties_obj(b"MC0").is_some());
     }
 }

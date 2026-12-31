@@ -15,10 +15,12 @@ use core::arch::x86_64::{
 };
 
 use crate::display_list::{
-    BlendMode, COLOR_WHITE, DisplayList, DrawKind, FillRule, PaintMode, ShadingKind, VERB_CLOSE,
-    VERB_CUBIC, VERB_LINE, VERB_MOVE, rgba8,
+    BlendMode, CompiledPattern, DisplayList, DrawKind, FillRule, GLYPH_FLAG_DIRECT_VECTOR,
+    GLYPH_FLAG_RAW_GID, GroupSpec, INLINE_IMAGE_OBJ_FLAG, Matrix2D, MeshSoA, PaintMode,
+    ShadingDraw, ShadingFuncEntry, ShadingKind, VERB_CLOSE, VERB_CUBIC, VERB_LINE, VERB_MOVE,
+    rgba8,
 };
-use crate::font::{FontRegistry, GlyphAtlas, GlyphKey};
+use crate::font::{FontFace, FontRegistry, GlyphAtlas, GlyphKey, GlyphOutline, OutlineSeg};
 use crate::simd_asm;
 
 /// Width and height of a rendered tile in pixels.
@@ -30,6 +32,11 @@ pub const TILE_PIXELS: usize = TILE_SIZE * TILE_SIZE;
 const MAX_FLATTEN_DEPTH: u8 = 10;
 const CUBIC_TOL_SQ: f32 = (0.25 * 4.0 / 3.0) * (0.25 * 4.0 / 3.0);
 const SENTINEL: u32 = u32::MAX;
+const MAX_GROUP_DEPTH: usize = 32;
+const MAX_SMASK_DEPTH: u8 = 4;
+const MAX_PATTERN_DEPTH: u8 = 64;
+const MAX_PATTERN_CELLS: usize = 16_384;
+const MAX_STROKE_EDGES: usize = 64_000;
 
 /// Exact rounded division by 255 for `x in 0..=65025` (`x + 128 <= 65153 <= 65535`).
 ///
@@ -722,8 +729,10 @@ pub struct RasterScratch {
     dash_sps: Vec<(usize, usize, bool)>,
     dash_pat: Vec<f32>,
     active: Vec<[f32; 5]>,
+    sub_cross: Vec<(f32, i32)>,
     area: [f32; TILE_SIZE],
     cover: [f32; TILE_SIZE],
+    cross_count: [u16; TILE_SIZE],
     cov_row: [u8; TILE_SIZE],
     clip_cov_row: [u8; TILE_SIZE],
     img_row: [u32; TILE_SIZE],
@@ -732,6 +741,29 @@ pub struct RasterScratch {
     clip_chain: Vec<u32>,
     cached_clip_id: u32,
     cached_clip_active: bool,
+    smask_buf: Box<[u8; TILE_PIXELS]>,
+    cached_smask_id: u32,
+    cached_smask_active: bool,
+    buf_pool: Vec<Box<[u32; TILE_PIXELS]>>,
+    alpha_pool: Vec<Box<[f32; TILE_PIXELS]>>,
+    mask_pool: Vec<Box<[u8; TILE_PIXELS]>>,
+    outline_scratch: GlyphOutline,
+    active_knockout_init: Option<Box<[u32; TILE_PIXELS]>>,
+    active_group_alpha: Option<Box<[f32; TILE_PIXELS]>>,
+    active_is_non_isolated: bool,
+    active_is_knockout: bool,
+}
+
+struct GroupFrame {
+    spec: GroupSpec,
+    parent_buf: Box<[u32; TILE_PIXELS]>,
+    init_backdrop: Option<Box<[u32; TILE_PIXELS]>>,
+    group_alpha: Option<Box<[f32; TILE_PIXELS]>>,
+    prev_knockout_init: Option<Box<[u32; TILE_PIXELS]>>,
+    prev_group_alpha: Option<Box<[f32; TILE_PIXELS]>>,
+    prev_is_non_isolated: bool,
+    prev_is_knockout: bool,
+    parent_is_knockout: bool,
 }
 
 impl Default for RasterScratch {
@@ -755,8 +787,10 @@ impl RasterScratch {
             dash_sps: Vec::new(),
             dash_pat: Vec::new(),
             active: Vec::new(),
+            sub_cross: Vec::new(),
             area: [0.0; TILE_SIZE],
             cover: [0.0; TILE_SIZE],
+            cross_count: [0; TILE_SIZE],
             cov_row: [0; TILE_SIZE],
             clip_cov_row: [0; TILE_SIZE],
             img_row: [0; TILE_SIZE],
@@ -771,6 +805,71 @@ impl RasterScratch {
             clip_chain: Vec::new(),
             cached_clip_id: 0,
             cached_clip_active: false,
+            smask_buf: vec![255u8; TILE_PIXELS]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!()),
+            cached_smask_id: 0,
+            cached_smask_active: false,
+            buf_pool: Vec::new(),
+            alpha_pool: Vec::new(),
+            mask_pool: Vec::new(),
+            outline_scratch: GlyphOutline::default(),
+            active_knockout_init: None,
+            active_group_alpha: None,
+            active_is_non_isolated: false,
+            active_is_knockout: false,
+        }
+    }
+
+    #[inline]
+    fn take_u32_buf(&mut self) -> Box<[u32; TILE_PIXELS]> {
+        self.buf_pool.pop().unwrap_or_else(|| {
+            vec![0u32; TILE_PIXELS]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!())
+        })
+    }
+
+    #[inline]
+    fn put_u32_buf(&mut self, buf: Box<[u32; TILE_PIXELS]>) {
+        if self.buf_pool.len() < 8 {
+            self.buf_pool.push(buf);
+        }
+    }
+
+    #[inline]
+    fn take_f32_buf(&mut self) -> Box<[f32; TILE_PIXELS]> {
+        self.alpha_pool.pop().unwrap_or_else(|| {
+            vec![0.0f32; TILE_PIXELS]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!())
+        })
+    }
+
+    #[inline]
+    fn put_f32_buf(&mut self, buf: Box<[f32; TILE_PIXELS]>) {
+        if self.alpha_pool.len() < 8 {
+            self.alpha_pool.push(buf);
+        }
+    }
+
+    #[inline]
+    fn take_u8_buf(&mut self) -> Box<[u8; TILE_PIXELS]> {
+        self.mask_pool.pop().unwrap_or_else(|| {
+            vec![0u8; TILE_PIXELS]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!())
+        })
+    }
+
+    #[inline]
+    fn put_u8_buf(&mut self, buf: Box<[u8; TILE_PIXELS]>) {
+        if self.mask_pool.len() < 8 {
+            self.mask_pool.push(buf);
         }
     }
 }
@@ -855,6 +954,19 @@ fn flatten_cubic_path(
     );
 }
 
+#[inline]
+fn fill_rule_cov_u8(winding: f32, fill_rule: FillRule) -> u8 {
+    let cov = match fill_rule {
+        FillRule::NonZero => winding.abs().min(1.0),
+        FillRule::EvenOdd => {
+            let w = winding.abs();
+            let m = w - 2.0 * (w * 0.5).floor();
+            if m > 1.0 { 2.0 - m } else { m }.clamp(0.0, 1.0)
+        }
+    };
+    (cov * 255.0 + 0.5) as u8
+}
+
 pub(crate) fn accumulate_scanline_edges(
     active: &[[f32; 5]],
     ry: i32,
@@ -862,9 +974,14 @@ pub(crate) fn accumulate_scanline_edges(
     area: &mut [f32],
     cover: &mut [f32],
 ) -> f32 {
-    accumulate_scanline_edges_inner(active, ry, width, false, area, cover)
+    let w = (width.max(0) as usize).min(area.len()).min(cover.len());
+    area[..w].fill(0.0);
+    cover[..w].fill(0.0);
+    accumulate_scanline_edges_inner(active, ry, width, false, area, cover, None).0
 }
 
+/// Assumes `area[..w]`, `cover[..w]`, and (when `Some`) `cross_count[..cw]` are already zeroed.
+/// Returns `(winding_left, row_lo, row_hi)` covering every modified column in `[0, w)`.
 fn accumulate_scanline_edges_inner(
     active: &[[f32; 5]],
     ry: i32,
@@ -872,14 +989,15 @@ fn accumulate_scanline_edges_inner(
     sorted_by_y0: bool,
     area: &mut [f32],
     cover: &mut [f32],
-) -> f32 {
+    mut cross_count: Option<&mut [u16]>,
+) -> (f32, usize, usize) {
     let w = (width.max(0) as usize).min(area.len()).min(cover.len());
     let w_i = w.min(i32::MAX as usize) as i32;
     let area = &mut area[..w];
     let cover = &mut cover[..w];
-    area.fill(0.0);
-    cover.fill(0.0);
 
+    let mut row_lo = w;
+    let mut row_hi = 0usize;
     let mut winding_left = 0.0f32;
     let row_top = ry as f32;
     let row_bot = row_top + 1.0;
@@ -922,6 +1040,13 @@ fn accumulate_scanline_edges_inner(
                 let x_mid = (0.5 * (x_lo + x_hi) - px as f32).clamp(0.0, 1.0);
                 area[pidx] += signed_dy * (1.0 - x_mid);
                 cover[pidx] += signed_dy;
+                if let Some(cc) = cross_count.as_deref_mut()
+                    && pidx < cc.len()
+                {
+                    cc[pidx] = cc[pidx].saturating_add(1);
+                }
+                row_lo = row_lo.min(pidx);
+                row_hi = row_hi.max(pidx + 1);
             }
         } else if x_hi <= 0.0 {
             winding_left += dir * dy;
@@ -934,6 +1059,10 @@ fn accumulate_scanline_edges_inner(
             }
             let px_lo = (x_lo.floor() as i32).max(0);
             let px_hi = (x_hi.ceil() as i32).min(w_i);
+            if px_lo < px_hi {
+                row_lo = row_lo.min(px_lo as usize);
+                row_hi = row_hi.max(px_hi as usize);
+            }
             for px in px_lo..px_hi {
                 let ix0 = (px as f32).max(x_lo);
                 let ix1 = ((px + 1) as f32).min(x_hi);
@@ -946,11 +1075,221 @@ fn accumulate_scanline_edges_inner(
                 let x_mid = (0.5 * (ix0 + ix1) - px as f32).clamp(0.0, 1.0);
                 area[pidx] += sub_dy * (1.0 - x_mid);
                 cover[pidx] += sub_dy;
+                if let Some(cc) = cross_count.as_deref_mut()
+                    && pidx < cc.len()
+                {
+                    cc[pidx] = cc[pidx].saturating_add(1);
+                }
             }
         }
     }
 
-    winding_left
+    (winding_left, row_lo, row_hi)
+}
+
+/// Exact 4-sub-scanline coverage resolver for a single pixel with >= 2 crossings.
+/// Prevents alternating `+1` / `-1` opposite-winding strips inside the same pixel
+/// from cancelling out to `0` (`tiras_opuestas`, `glifo_opuesto`, `glifos_opuestos`).
+fn exact_subpixel_coverage_pixel(
+    active: &[[f32; 5]],
+    px: usize,
+    ry: i32,
+    sorted_by_y0: bool,
+    fill_rule: FillRule,
+    crossings: &mut Vec<(f32, i32)>,
+) -> f32 {
+    let x_left = px as f32;
+    let x_right = x_left + 1.0;
+    let row_top = ry as f32;
+    let row_bot = row_top + 1.0;
+
+    // Collect vertical breakpoints for exact trapezoidal midpoint integration when few edges
+    // terminate inside this row; fall back to 16 uniform sub-scanlines when dense.
+    let mut y_breaks = [0.0f32; 34];
+    y_breaks[0] = row_top;
+    y_breaks[1] = row_bot;
+    let mut nb = 2usize;
+    let mut exact_slabs = true;
+
+    for e in active {
+        let y0 = e[1];
+        let y1 = e[2];
+        if sorted_by_y0 && y0 >= row_bot {
+            break;
+        }
+        if y1 <= row_top || y0 >= row_bot {
+            continue;
+        }
+        for yv in [y0, y1] {
+            if yv > row_top + 1e-6 && yv < row_bot - 1e-6 {
+                let dup = y_breaks[..nb].iter().any(|&b| (b - yv).abs() <= 1e-6);
+                if !dup {
+                    if nb < y_breaks.len() {
+                        y_breaks[nb] = yv;
+                        nb += 1;
+                    } else {
+                        exact_slabs = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !exact_slabs {
+            break;
+        }
+    }
+
+    if exact_slabs {
+        y_breaks[..nb].sort_unstable_by(f32::total_cmp);
+    }
+
+    let mut total_cov = 0.0f32;
+    let slab_count = if exact_slabs { nb - 1 } else { 16 };
+    for s in 0..slab_count {
+        let (sub_y, slab_h) = if exact_slabs {
+            let ya = y_breaks[s];
+            let yb = y_breaks[s + 1];
+            let h = yb - ya;
+            if h <= 1e-6 {
+                continue;
+            }
+            (0.5 * (ya + yb), h)
+        } else {
+            const SUB_STEP: f32 = 1.0 / 16.0;
+            (row_top + (s as f32 + 0.5) * SUB_STEP, SUB_STEP)
+        };
+        let mut winding_left = 0i32;
+        crossings.clear();
+
+        for e in active {
+            let y0 = e[1];
+            let y1 = e[2];
+            if sorted_by_y0 && y0 > sub_y {
+                break;
+            }
+            if sub_y < y0 || sub_y >= y1 {
+                continue;
+            }
+            let x = e[0] + (sub_y - y0) * e[3];
+            let dir = if e[4] >= 0.0 { 1 } else { -1 };
+            if x <= x_left {
+                winding_left += dir;
+            } else if x < x_right {
+                crossings.push((x, dir));
+            }
+        }
+
+        if crossings.is_empty() {
+            let inside = match fill_rule {
+                FillRule::NonZero => winding_left != 0,
+                FillRule::EvenOdd => (winding_left & 1) != 0,
+            };
+            if inside {
+                total_cov += slab_h;
+            }
+            continue;
+        }
+
+        crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut w = winding_left;
+        let mut cur_x = x_left;
+        let mut span_cov = 0.0f32;
+        for &(cx, dir) in crossings.iter() {
+            let seg = cx - cur_x;
+            if seg > 0.0 {
+                let inside = match fill_rule {
+                    FillRule::NonZero => w != 0,
+                    FillRule::EvenOdd => (w & 1) != 0,
+                };
+                if inside {
+                    span_cov += seg;
+                }
+                cur_x = cx;
+            }
+            w += dir;
+        }
+        let tail = x_right - cur_x;
+        if tail > 0.0 {
+            let inside = match fill_rule {
+                FillRule::NonZero => w != 0,
+                FillRule::EvenOdd => (w & 1) != 0,
+            };
+            if inside {
+                span_cov += tail;
+            }
+        }
+        total_cov += span_cov * slab_h;
+    }
+
+    total_cov.clamp(0.0, 1.0)
+}
+
+#[inline]
+fn blend_lum(c: [f32; 3]) -> f32 {
+    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+
+#[inline]
+fn blend_clip_color(mut c: [f32; 3]) -> [f32; 3] {
+    let l = blend_lum(c);
+    let n = c[0].min(c[1]).min(c[2]);
+    let x = c[0].max(c[1]).max(c[2]);
+    if n < 0.0 {
+        let denom = l - n;
+        if denom > 1e-6 {
+            for ch in &mut c {
+                *ch = l + (*ch - l) * l / denom;
+            }
+        }
+    }
+    if x > 1.0 {
+        let denom = x - l;
+        if denom > 1e-6 {
+            for ch in &mut c {
+                *ch = l + (*ch - l) * (1.0 - l) / denom;
+            }
+        }
+    }
+    [
+        c[0].clamp(0.0, 1.0),
+        c[1].clamp(0.0, 1.0),
+        c[2].clamp(0.0, 1.0),
+    ]
+}
+
+#[inline]
+fn blend_set_lum(c: [f32; 3], l: f32) -> [f32; 3] {
+    let d = l - blend_lum(c);
+    blend_clip_color([c[0] + d, c[1] + d, c[2] + d])
+}
+
+#[inline]
+fn blend_sat(c: [f32; 3]) -> f32 {
+    c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+}
+
+#[inline]
+fn blend_set_sat(mut c: [f32; 3], s: f32) -> [f32; 3] {
+    let mut idx = [0usize, 1, 2];
+    if c[idx[0]] > c[idx[1]] {
+        idx.swap(0, 1);
+    }
+    if c[idx[1]] > c[idx[2]] {
+        idx.swap(1, 2);
+    }
+    if c[idx[0]] > c[idx[1]] {
+        idx.swap(0, 1);
+    }
+    let (i_min, i_mid, i_max) = (idx[0], idx[1], idx[2]);
+    if c[i_max] > c[i_min] {
+        c[i_mid] = (c[i_mid] - c[i_min]) * s / (c[i_max] - c[i_min]);
+        c[i_max] = s;
+    } else {
+        c[i_mid] = 0.0;
+        c[i_max] = 0.0;
+    }
+    c[i_min] = 0.0;
+    c
 }
 
 #[inline]
@@ -1007,38 +1346,348 @@ fn blend_channel_pdf(cb: f32, cs: f32, mode: BlendMode) -> f32 {
                 cb + (2.0 * cs - 1.0) * (d - cb)
             }
         }
+        BlendMode::Hue | BlendMode::Saturation | BlendMode::Color | BlendMode::Luminosity => cs,
     }
+}
+
+#[inline]
+fn blend_rgb_pdf(cb: [f32; 3], cs: [f32; 3], mode: BlendMode) -> [f32; 3] {
+    match mode {
+        BlendMode::Hue => blend_set_lum(blend_set_sat(cs, blend_sat(cb)), blend_lum(cb)),
+        BlendMode::Saturation => blend_set_lum(blend_set_sat(cb, blend_sat(cs)), blend_lum(cb)),
+        BlendMode::Color => blend_set_lum(cs, blend_lum(cb)),
+        BlendMode::Luminosity => blend_set_lum(cb, blend_lum(cs)),
+        _ => [
+            blend_channel_pdf(cb[0], cs[0], mode),
+            blend_channel_pdf(cb[1], cs[1], mode),
+            blend_channel_pdf(cb[2], cs[2], mode),
+        ],
+    }
+}
+
+/// Exact ISO 32000-1 §11.3.3 premultiplied compositing of straight source `(cs, a_s)` over
+/// premultiplied destination `dst_px`.
+#[inline]
+fn blend_premul_pixel_pdf(dst_px: u32, cs: [f32; 3], a_s: f32, mode: BlendMode) -> u32 {
+    if a_s <= 0.0 {
+        return dst_px;
+    }
+    let a_s = a_s.clamp(0.0, 1.0);
+    let [dr, dg, db, da] = dst_px.to_le_bytes();
+    let a_b = f32::from(da) / 255.0;
+    let out_a = (a_b + a_s - a_b * a_s).clamp(0.0, 1.0);
+    let (out_pr, out_pg, out_pb) = if da == 0 {
+        (cs[0] * a_s, cs[1] * a_s, cs[2] * a_s)
+    } else {
+        let p_b = [
+            f32::from(dr) / 255.0,
+            f32::from(dg) / 255.0,
+            f32::from(db) / 255.0,
+        ];
+        let inv_ab = 1.0 / a_b;
+        let cb = [
+            (p_b[0] * inv_ab).clamp(0.0, 1.0),
+            (p_b[1] * inv_ab).clamp(0.0, 1.0),
+            (p_b[2] * inv_ab).clamp(0.0, 1.0),
+        ];
+        let b = blend_rgb_pdf(cb, cs, mode);
+        let inv_as = 1.0 - a_s;
+        let one_minus_ab = 1.0 - a_b;
+        (
+            inv_as * p_b[0] + a_s * (one_minus_ab * cs[0] + a_b * b[0]),
+            inv_as * p_b[1] + a_s * (one_minus_ab * cs[1] + a_b * b[1]),
+            inv_as * p_b[2] + a_s * (one_minus_ab * cs[2] + a_b * b[2]),
+        )
+    };
+    rgba8(
+        (out_pr.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        (out_pg.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        (out_pb.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        (out_a * 255.0 + 0.5) as u8,
+    )
+}
+
+#[inline]
+fn lerp_premul_pixel(p_prev: u32, p_new: u32, f: f32) -> u32 {
+    if f <= 0.0 {
+        return p_prev;
+    }
+    if f >= 1.0 {
+        return p_new;
+    }
+    let [r0, g0, b0, a0] = p_prev.to_le_bytes();
+    let [r1, g1, b1, a1] = p_new.to_le_bytes();
+    let inv_f = 1.0 - f;
+    rgba8(
+        (f32::from(r0) * inv_f + f32::from(r1) * f + 0.5).clamp(0.0, 255.0) as u8,
+        (f32::from(g0) * inv_f + f32::from(g1) * f + 0.5).clamp(0.0, 255.0) as u8,
+        (f32::from(b0) * inv_f + f32::from(b1) * f + 0.5).clamp(0.0, 255.0) as u8,
+        (f32::from(a0) * inv_f + f32::from(a1) * f + 0.5).clamp(0.0, 255.0) as u8,
+    )
 }
 
 fn blend_coverage_mode(dst: &mut [u32], cov: &[u8], color: u32, mode: BlendMode) {
     match mode {
         BlendMode::Normal => blend_coverage_src_over(dst, cov, color),
-        BlendMode::Multiply => simd_asm::blend_multiply_coverage(dst, cov, color),
+        BlendMode::Multiply if dst.iter().all(|&p| (p >> 24) == 255) => {
+            simd_asm::blend_multiply_coverage(dst, cov, color);
+        }
         _ => {
             let [sr, sg, sb, sa] = color.to_le_bytes();
-            let cs_r = f32::from(sr) / 255.0;
-            let cs_g = f32::from(sg) / 255.0;
-            let cs_b = f32::from(sb) / 255.0;
+            if sa == 0 {
+                return;
+            }
+            let cs = [
+                f32::from(sr) / 255.0,
+                f32::from(sg) / 255.0,
+                f32::from(sb) / 255.0,
+            ];
+            let sa_f = f32::from(sa) / 255.0;
             for (px, &c) in dst.iter_mut().zip(cov) {
-                if c == 0 || sa == 0 {
+                if c == 0 {
                     continue;
                 }
-                let a = div255_u16(u16::from(sa) * u16::from(c));
-                let inv_a = 255 - a;
-                let [dr, dg, db, da] = px.to_le_bytes();
-                let br =
-                    (blend_channel_pdf(f32::from(dr) / 255.0, cs_r, mode) * 255.0 + 0.5) as u16;
-                let bg =
-                    (blend_channel_pdf(f32::from(dg) / 255.0, cs_g, mode) * 255.0 + 0.5) as u16;
-                let bb =
-                    (blend_channel_pdf(f32::from(db) / 255.0, cs_b, mode) * 255.0 + 0.5) as u16;
-                let r = div255_u16(br * a + u16::from(dr) * inv_a) as u8;
-                let g = div255_u16(bg * a + u16::from(dg) * inv_a) as u8;
-                let b = div255_u16(bb * a + u16::from(db) * inv_a) as u8;
-                let oa = div255_u16(255 * a + u16::from(da) * inv_a) as u8;
-                *px = rgba8(r, g, b, oa);
+                if mode == BlendMode::Multiply && (*px >> 24) == 255 {
+                    let a = div255_u16(u16::from(sa) * u16::from(c));
+                    let inv_a = 255 - a;
+                    let [dr, dg, db, _] = px.to_le_bytes();
+                    let mr = div255_u16(u16::from(sr) * u16::from(dr));
+                    let mg = div255_u16(u16::from(sg) * u16::from(dg));
+                    let mb = div255_u16(u16::from(sb) * u16::from(db));
+                    *px = rgba8(
+                        div255_u16(mr * a + u16::from(dr) * inv_a) as u8,
+                        div255_u16(mg * a + u16::from(dg) * inv_a) as u8,
+                        div255_u16(mb * a + u16::from(db) * inv_a) as u8,
+                        255,
+                    );
+                } else {
+                    let a_s = sa_f * (f32::from(c) / 255.0);
+                    *px = blend_premul_pixel_pdf(*px, cs, a_s, mode);
+                }
             }
         }
+    }
+}
+
+/// Blends straight `color` with per-pixel shape coverage `cov` into a row slice `dst`,
+/// respecting active transparency group state (non-isolated alpha & ISO 32000-1 §11.4.6 knockout).
+#[allow(clippy::too_many_arguments)]
+fn blend_coverage_row_into_active(
+    dst: &mut [u32],
+    row_start: usize,
+    cov: &[u8],
+    color: u32,
+    mode: BlendMode,
+    knockout_init: Option<&[u32; TILE_PIXELS]>,
+    group_alpha: Option<&mut [f32; TILE_PIXELS]>,
+    is_non_isolated: bool,
+    is_knockout: bool,
+) {
+    if !is_knockout && !is_non_isolated {
+        blend_coverage_mode(dst, cov, color, mode);
+        return;
+    }
+    let [sr, sg, sb, sa] = color.to_le_bytes();
+    let cs = [
+        f32::from(sr) / 255.0,
+        f32::from(sg) / 255.0,
+        f32::from(sb) / 255.0,
+    ];
+    let q = f32::from(sa) / 255.0;
+    let n = dst.len().min(cov.len());
+
+    if is_knockout && let Some(kinit) = knockout_init {
+        if let Some(ga) = group_alpha {
+            for k in 0..n {
+                let c = cov[k];
+                if c == 0 {
+                    continue;
+                }
+                let f = f32::from(c) / 255.0;
+                let a_s = f * q;
+                let gi = row_start + k;
+                let p_new = blend_premul_pixel_pdf(kinit[gi], cs, a_s, mode);
+                dst[k] = lerp_premul_pixel(dst[k], p_new, f);
+                ga[gi] = ((1.0 - f) * ga[gi] + f * a_s).clamp(0.0, 1.0);
+            }
+        } else {
+            for k in 0..n {
+                let c = cov[k];
+                if c == 0 {
+                    continue;
+                }
+                let f = f32::from(c) / 255.0;
+                let a_s = f * q;
+                let gi = row_start + k;
+                let p_new = blend_premul_pixel_pdf(kinit[gi], cs, a_s, mode);
+                dst[k] = lerp_premul_pixel(dst[k], p_new, f);
+            }
+        }
+        return;
+    }
+
+    // Non-isolated, non-knockout: normal blend + accumulate group alpha `a_g = a_g + a_s - a_g * a_s`.
+    blend_coverage_mode(dst, cov, color, mode);
+    if let Some(ga) = group_alpha
+        && sa > 0
+    {
+        for (k, &c) in cov[..n].iter().enumerate() {
+            if c == 0 {
+                continue;
+            }
+            let a_s = q * (f32::from(c) / 255.0);
+            let gi = row_start + k;
+            let ag = ga[gi];
+            ga[gi] = (ag + a_s - ag * a_s).clamp(0.0, 1.0);
+        }
+    }
+}
+
+/// Evaluates blending a single straight pixel `(sr, sg, sb, sa)` with shape factor `f_u8`
+/// against premultiplied backdrop `p_bg` and group alpha `orig_ga`.
+/// Returns `(new_premul_pixel, new_group_alpha)`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_single_pixel_blend(
+    p_bg: u32,
+    orig_ga: f32,
+    sr: u8,
+    sg: u8,
+    sb: u8,
+    sa: u8,
+    f_u8: u8,
+    mode: BlendMode,
+    knockout_bg: Option<u32>,
+    is_non_isolated: bool,
+    is_knockout: bool,
+) -> (u32, f32) {
+    if f_u8 == 0 {
+        return (p_bg, orig_ga);
+    }
+    if !is_knockout && !is_non_isolated {
+        if sa == 0 {
+            return (p_bg, orig_ga);
+        }
+        let p_new = if mode == BlendMode::Normal {
+            let eff_a = div255_u16(u16::from(sa) * u16::from(f_u8));
+            blend_pixel_u16(u16::from(sr), u16::from(sg), u16::from(sb), eff_a, p_bg)
+        } else {
+            let cs = [
+                f32::from(sr) / 255.0,
+                f32::from(sg) / 255.0,
+                f32::from(sb) / 255.0,
+            ];
+            let a_s = (f32::from(sa) / 255.0) * (f32::from(f_u8) / 255.0);
+            blend_premul_pixel_pdf(p_bg, cs, a_s, mode)
+        };
+        return (p_new, orig_ga);
+    }
+    let cs = [
+        f32::from(sr) / 255.0,
+        f32::from(sg) / 255.0,
+        f32::from(sb) / 255.0,
+    ];
+    let f = f32::from(f_u8) / 255.0;
+    let q = f32::from(sa) / 255.0;
+    let a_s = f * q;
+    if is_knockout && let Some(kbg) = knockout_bg {
+        let p_new = blend_premul_pixel_pdf(kbg, cs, a_s, mode);
+        let p_out = lerp_premul_pixel(p_bg, p_new, f);
+        let ga_out = ((1.0 - f) * orig_ga + f * a_s).clamp(0.0, 1.0);
+        (p_out, ga_out)
+    } else if sa > 0 {
+        let p_out = blend_premul_pixel_pdf(p_bg, cs, a_s, mode);
+        let ga_out = (orig_ga + a_s - orig_ga * a_s).clamp(0.0, 1.0);
+        (p_out, ga_out)
+    } else {
+        (p_bg, orig_ga)
+    }
+}
+
+/// Blends a single straight pixel `(sr, sg, sb, sa)` with shape factor `f` into `tile_out[idx]`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn blend_single_pixel_into_active(
+    tile_out: &mut [u32; TILE_PIXELS],
+    idx: usize,
+    sr: u8,
+    sg: u8,
+    sb: u8,
+    sa: u8,
+    f_u8: u8,
+    mode: BlendMode,
+    knockout_init: Option<&[u32; TILE_PIXELS]>,
+    group_alpha: Option<&mut [f32; TILE_PIXELS]>,
+    is_non_isolated: bool,
+    is_knockout: bool,
+) {
+    if f_u8 == 0 {
+        return;
+    }
+    let orig_ga = group_alpha.as_deref().map_or(0.0, |ga| ga[idx]);
+    let ko_bg = knockout_init.map(|k| k[idx]);
+    let (p_out, ga_out) = eval_single_pixel_blend(
+        tile_out[idx],
+        orig_ga,
+        sr,
+        sg,
+        sb,
+        sa,
+        f_u8,
+        mode,
+        ko_bg,
+        is_non_isolated,
+        is_knockout,
+    );
+    tile_out[idx] = p_out;
+    if (is_knockout || is_non_isolated)
+        && let Some(ga) = group_alpha
+    {
+        ga[idx] = ga_out;
+    }
+}
+
+/// Composites premultiplied RGBA8888 `src` onto premultiplied `dst` with `group_alpha`,
+/// optional `mask`, and PDF `mode`.
+fn composite_premul_buf_mode(
+    dst: &mut [u32],
+    src: &[u32],
+    group_alpha: u8,
+    mask: Option<&[u8]>,
+    mode: BlendMode,
+) {
+    if group_alpha == 0 {
+        return;
+    }
+    if mode == BlendMode::Normal {
+        simd_asm::composite_premul_src_over(dst, src, group_alpha, mask);
+        return;
+    }
+    let n = match mask {
+        Some(m) => dst.len().min(src.len()).min(m.len()),
+        None => dst.len().min(src.len()),
+    };
+    let ga = u16::from(group_alpha);
+    for i in 0..n {
+        let eff = match mask {
+            Some(m) => div255_u16(ga * u16::from(m[i])),
+            None => ga,
+        };
+        if eff == 0 {
+            continue;
+        }
+        let [sr, sg, sb, sa] = src[i].to_le_bytes();
+        if sa == 0 {
+            continue;
+        }
+        let a_s = (f32::from(sa) / 255.0) * (f32::from(eff) / 255.0);
+        let inv_sa = 1.0 / f32::from(sa);
+        let cs = [
+            (f32::from(sr) * inv_sa).clamp(0.0, 1.0),
+            (f32::from(sg) * inv_sa).clamp(0.0, 1.0),
+            (f32::from(sb) * inv_sa).clamp(0.0, 1.0),
+        ];
+        dst[i] = blend_premul_pixel_pdf(dst[i], cs, a_s, mode);
     }
 }
 
@@ -1182,7 +1831,7 @@ fn expand_stroke_subpaths(
     let pad = half_w * miter_limit.clamp(1.0, 200.0) + 2.0;
 
     for &(s_start, s_end, closed) in subpaths {
-        if out_edges.len() >= 64_000 {
+        if out_edges.len() >= MAX_STROKE_EDGES {
             break;
         }
         if s_start >= s_end || s_end > segs.len() {
@@ -1216,9 +1865,10 @@ fn expand_stroke_subpaths(
 
         let mut prev_norm: Option<(f32, f32, f32, f32)> = None;
         let mut first_norm: Option<(f32, f32, f32, f32)> = None;
+        let mut prev_seg: Option<[f32; 4]> = None;
 
         for &[x0, y0, x1, y1] in sp {
-            if out_edges.len() >= 64_000 {
+            if out_edges.len() >= MAX_STROKE_EDGES {
                 break;
             }
             let dx = x1 - x0;
@@ -1227,18 +1877,32 @@ fn expand_stroke_subpaths(
             if !len_sq.is_finite() || len_sq <= 1e-10 {
                 continue;
             }
+            // Deduplicate identical consecutive same-or-reversed segments
+            // (e.g. `lineas_repetidas.pdf` with 100k alternating back-and-forth segments).
+            if let Some(ps) = prev_seg {
+                let same = (ps[0] - x0).abs() <= 1e-4
+                    && (ps[1] - y0).abs() <= 1e-4
+                    && (ps[2] - x1).abs() <= 1e-4
+                    && (ps[3] - y1).abs() <= 1e-4;
+                let rev = (ps[0] - x1).abs() <= 1e-4
+                    && (ps[1] - y1).abs() <= 1e-4
+                    && (ps[2] - x0).abs() <= 1e-4
+                    && (ps[3] - y0).abs() <= 1e-4;
+                if same || rev {
+                    continue;
+                }
+            }
+            prev_seg = Some([x0, y0, x1, y1]);
+
             let inv_len = 1.0 / len_sq.sqrt();
             let ux = dx * inv_len;
             let uy = dy * inv_len;
             let nx = -uy * half_w;
             let ny = ux * half_w;
 
-            // Per-segment tile-bbox cull (prevents hangs on giant off-screen paths).
-            let smin_x = x0.min(x1) - pad;
-            let smax_x = x0.max(x1) + pad;
-            let smin_y = y0.min(y1) - pad;
-            let smax_y = y0.max(y1) + pad;
-            if smax_x >= 0.0 && smin_x <= tile_f && smax_y >= 0.0 && smin_y <= tile_f {
+            // Per-segment tile-clip cull BEFORE emitting edges or counting toward MAX_STROKE_EDGES.
+            if clip_segment_to_box(x0, y0, x1, y1, -pad, -pad, tile_f + pad, tile_f + pad).is_some()
+            {
                 let (ax, ay, bx, by) = if prev_norm.is_none() && !closed && line_cap == 2 {
                     (x0 - ux * half_w, y0 - uy * half_w, x1, y1)
                 } else {
@@ -1327,6 +1991,87 @@ fn expand_stroke_subpaths(
     }
 }
 
+/// Liang-Barsky parametric clip of segment `[x0, y0] -> [x1, y1]` to axis-aligned box
+/// `[rmin_x, rmin_y] x [rmax_x, rmax_y]`. Returns `Some((t_enter, t_exit))` in `[0, 1]`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn clip_segment_to_box(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    rmin_x: f32,
+    rmin_y: f32,
+    rmax_x: f32,
+    rmax_y: f32,
+) -> Option<(f32, f32)> {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    let edges = [
+        (-dx, x0 - rmin_x),
+        (dx, rmax_x - x0),
+        (-dy, y0 - rmin_y),
+        (dy, rmax_y - y0),
+    ];
+    for (p, q) in edges {
+        if p.abs() <= 1e-12 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    if t0 <= t1 { Some((t0, t1)) } else { None }
+}
+
+/// Advances dash state `(pat_idx, remaining, draw_on)` by `dist` modulo `period`.
+#[inline]
+fn advance_dash_state(
+    pat: &[f32],
+    pat_len: usize,
+    period: f32,
+    dist: f32,
+    pat_idx: &mut usize,
+    remaining: &mut f32,
+    draw_on: &mut bool,
+) {
+    let n = pat.len();
+    if n == 0 || period <= 1e-9 || !dist.is_finite() || dist <= 0.0 {
+        return;
+    }
+    let mut skip = dist.rem_euclid(period);
+    if skip <= 0.0 {
+        return;
+    }
+    let mut guard = 0usize;
+    while skip > *remaining && guard <= pat_len * 2 {
+        skip -= *remaining;
+        *pat_idx = (*pat_idx + 1) % pat_len;
+        *draw_on = pat_idx.is_multiple_of(2);
+        *remaining = pat[*pat_idx % n].max(0.0);
+        guard += 1;
+    }
+    *remaining = (*remaining - skip).max(0.0);
+}
+
 /// Applies PDF dashing to `segs`, returning an alpha multiplier for sub-pixel periods.
 #[allow(clippy::too_many_arguments)]
 fn apply_dash_pattern(
@@ -1335,6 +2080,7 @@ fn apply_dash_pattern(
     dash_values: &[f32],
     dash_phase: f32,
     zoom: f32,
+    pad: f32,
     pat: &mut Vec<f32>,
     out_segs: &mut Vec<[f32; 4]>,
     out_subpaths: &mut Vec<(usize, usize, bool)>,
@@ -1365,20 +2111,24 @@ fn apply_dash_pattern(
 
     out_segs.clear();
     out_subpaths.clear();
+    let tile_f = TILE_SIZE as f32;
+    let rmin = -pad;
+    let rmax = tile_f + pad;
     let phase = (dash_phase * zoom).rem_euclid(period);
 
     for &(s_start, s_end, _closed) in subpaths {
         let mut pat_idx = 0usize;
         let mut remaining = pat[0];
         let mut draw_on = true;
-        let mut skip = phase;
-        while skip > remaining && remaining >= 0.0 {
-            skip -= remaining;
-            pat_idx = (pat_idx + 1) % pat_len;
-            draw_on = pat_idx.is_multiple_of(2);
-            remaining = pat[pat_idx % n];
-        }
-        remaining -= skip;
+        advance_dash_state(
+            pat,
+            pat_len,
+            period,
+            phase,
+            &mut pat_idx,
+            &mut remaining,
+            &mut draw_on,
+        );
 
         for &[x0, y0, x1, y1] in &segs[s_start..s_end] {
             let dx = x1 - x0;
@@ -1387,10 +2137,42 @@ fn apply_dash_pattern(
             if seg_len <= 1e-6 || !seg_len.is_finite() {
                 continue;
             }
+            let Some((t_enter, t_exit)) =
+                clip_segment_to_box(x0, y0, x1, y1, rmin, rmin, rmax, rmax)
+            else {
+                // Entire segment is outside expanded tile box: advance phase analytically.
+                advance_dash_state(
+                    pat,
+                    pat_len,
+                    period,
+                    seg_len,
+                    &mut pat_idx,
+                    &mut remaining,
+                    &mut draw_on,
+                );
+                continue;
+            };
+
+            let enter_dist = (t_enter * seg_len).max(0.0);
+            let exit_dist = (t_exit * seg_len).min(seg_len);
+
+            // Analytic skip from 0 to enter_dist.
+            if enter_dist > 0.0 {
+                advance_dash_state(
+                    pat,
+                    pat_len,
+                    period,
+                    enter_dist,
+                    &mut pat_idx,
+                    &mut remaining,
+                    &mut draw_on,
+                );
+            }
+
             let inv = 1.0 / seg_len;
-            let mut traveled = 0.0f32;
-            while traveled < seg_len && out_segs.len() < MAX_DASH_SEGS {
-                let take = remaining.min(seg_len - traveled);
+            let mut traveled = enter_dist;
+            while traveled < exit_dist && out_segs.len() < MAX_DASH_SEGS {
+                let take = remaining.min(exit_dist - traveled);
                 if take > 1e-6 && draw_on {
                     let t0 = traveled * inv;
                     let t1 = (traveled + take) * inv;
@@ -1405,6 +2187,20 @@ fn apply_dash_pattern(
                     draw_on = pat_idx.is_multiple_of(2);
                     remaining = pat[pat_idx % n].max(0.0);
                 }
+            }
+
+            // Advance analytically over any unconsumed tail [traveled, seg_len].
+            let tail = seg_len - traveled;
+            if tail > 0.0 {
+                advance_dash_state(
+                    pat,
+                    pat_len,
+                    period,
+                    tail,
+                    &mut pat_idx,
+                    &mut remaining,
+                    &mut draw_on,
+                );
             }
         }
     }
@@ -1441,7 +2237,7 @@ fn rasterize_edges_to_mask(edges: &[[f32; 4]], fill_rule: FillRule, scratch: &mu
             core::mem::swap(&mut y0, &mut y1);
             -1.0f32
         };
-        if y1 <= 0.0 || y0 >= tile_f {
+        if y1 <= 0.0 || y0 >= tile_f || (x0 >= tile_f && x1 >= tile_f) {
             continue;
         }
         let inv_slope = (x1 - x0) / (y1 - y0);
@@ -1458,29 +2254,44 @@ fn rasterize_edges_to_mask(edges: &[[f32; 4]], fill_rule: FillRule, scratch: &mu
     }
 
     for ry in min_y..max_y {
-        let winding_left = accumulate_scanline_edges(
+        let (winding_left, row_lo, row_hi) = accumulate_scanline_edges_inner(
             &scratch.active,
             ry,
             tile_i,
+            false,
             &mut scratch.area,
             &mut scratch.cover,
+            None,
         );
-        let mut acc = winding_left;
         let row_start = (ry as usize) * TILE_SIZE;
         let dst_row = &mut scratch.clip_tmp[row_start..row_start + TILE_SIZE];
-        for x in 0..TILE_SIZE {
+        if row_lo >= row_hi {
+            let q = fill_rule_cov_u8(winding_left, fill_rule);
+            if q != 0 {
+                dst_row.fill(q);
+            }
+            continue;
+        }
+        let mut acc = winding_left;
+        if row_lo > 0 {
+            let q_pre = fill_rule_cov_u8(winding_left, fill_rule);
+            if q_pre != 0 {
+                dst_row[0..row_lo].fill(q_pre);
+            }
+        }
+        for x in row_lo..row_hi {
             let winding = acc + scratch.area[x];
             acc += scratch.cover[x];
-            let cov = match fill_rule {
-                FillRule::NonZero => winding.abs().min(1.0),
-                FillRule::EvenOdd => {
-                    let w = winding.abs();
-                    let m = w - 2.0 * (w * 0.5).floor();
-                    if m > 1.0 { 2.0 - m } else { m }.clamp(0.0, 1.0)
-                }
-            };
-            dst_row[x] = (cov * 255.0 + 0.5) as u8;
+            dst_row[x] = fill_rule_cov_u8(winding, fill_rule);
         }
+        if row_hi < TILE_SIZE {
+            let q_suf = fill_rule_cov_u8(acc, fill_rule);
+            if q_suf != 0 {
+                dst_row[row_hi..TILE_SIZE].fill(q_suf);
+            }
+        }
+        scratch.area[row_lo..row_hi].fill(0.0);
+        scratch.cover[row_lo..row_hi].fill(0.0);
     }
 }
 
@@ -1715,17 +2526,123 @@ fn ensure_clip_mask(
     initialized
 }
 
+/// Renders and caches soft mask `smask_id` (1-based) into `scratch.smask_buf`.
+/// Returns `true` when `scratch.smask_buf` holds an active mask for this tile.
+#[allow(clippy::too_many_arguments)]
+fn ensure_soft_mask(
+    dl: &DisplayList,
+    smask_id: u32,
+    view: TileView,
+    registry: &FontRegistry,
+    atlas: &mut GlyphAtlas,
+    images: &[DecodedImage<'_>],
+    scratch: &mut RasterScratch,
+    pattern_depth: u8,
+    smask_depth: u8,
+) -> bool {
+    if smask_id == 0 || smask_depth >= MAX_SMASK_DEPTH {
+        return false;
+    }
+    if scratch.cached_smask_id == smask_id {
+        return scratch.cached_smask_active;
+    }
+    let Some(spec) = dl.soft_masks.get((smask_id - 1) as usize) else {
+        scratch.cached_smask_id = smask_id;
+        scratch.cached_smask_active = false;
+        return false;
+    };
+
+    // Save outer clip & smask cache state so rendering the mask group does not clobber them.
+    let saved_clip_id = scratch.cached_clip_id;
+    let saved_clip_active = scratch.cached_clip_active;
+    let saved_clip_mask = if saved_clip_active {
+        let mut b = scratch.take_u8_buf();
+        b.copy_from_slice(&scratch.clip_mask[..]);
+        Some(b)
+    } else {
+        None
+    };
+    let saved_knockout_init = scratch.active_knockout_init.take();
+    let saved_group_alpha = scratch.active_group_alpha.take();
+    let saved_is_non_isolated = scratch.active_is_non_isolated;
+    let saved_is_knockout = scratch.active_is_knockout;
+    scratch.active_is_non_isolated = false;
+    scratch.active_is_knockout = false;
+
+    let mut mask_tile = scratch.take_u32_buf();
+    mask_tile.fill(0);
+    render_dl_into_premul_tile(
+        &spec.group_dl,
+        view,
+        registry,
+        atlas,
+        images,
+        scratch,
+        &mut mask_tile,
+        pattern_depth,
+        smask_depth + 1,
+    );
+
+    let [br, bg, bb] = spec.backdrop;
+    let tf = spec.transfer_fn.as_ref();
+    let mut tf_out = [0.0f32; 4];
+    for (i, &px) in mask_tile.iter().enumerate() {
+        let [pr, pg, pb, a_u8] = px.to_le_bytes();
+        let mut val = if spec.luminosity {
+            let a = f32::from(a_u8) / 255.0;
+            let inv_a = 1.0 - a;
+            let r = (f32::from(pr) / 255.0 + br * inv_a).clamp(0.0, 1.0);
+            let g = (f32::from(pg) / 255.0 + bg * inv_a).clamp(0.0, 1.0);
+            let b = (f32::from(pb) / 255.0 + bb * inv_a).clamp(0.0, 1.0);
+            (0.30 * r + 0.59 * g + 0.11 * b).clamp(0.0, 1.0)
+        } else {
+            f32::from(a_u8) / 255.0
+        };
+        if let Some(func) = tf {
+            let got = func.eval(&[val], &mut tf_out);
+            if got > 0 && tf_out[0].is_finite() {
+                val = tf_out[0].clamp(0.0, 1.0);
+            }
+        }
+        scratch.smask_buf[i] = (val * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    }
+
+    scratch.put_u32_buf(mask_tile);
+
+    // Restore outer clip & group state.
+    if let Some(b) = saved_clip_mask {
+        scratch.clip_mask.copy_from_slice(&b[..]);
+        scratch.put_u8_buf(b);
+    }
+    scratch.cached_clip_id = saved_clip_id;
+    scratch.cached_clip_active = saved_clip_active;
+    scratch.active_knockout_init = saved_knockout_init;
+    scratch.active_group_alpha = saved_group_alpha;
+    scratch.active_is_non_isolated = saved_is_non_isolated;
+    scratch.active_is_knockout = saved_is_knockout;
+
+    scratch.cached_smask_id = smask_id;
+    scratch.cached_smask_active = true;
+    true
+}
+
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn rasterize_edges_to_tile(
     edges: &[[f32; 4]],
     fill_rule: FillRule,
     color: u32,
     blend_mode: BlendMode,
     use_clip: bool,
+    use_smask: bool,
     scratch: &mut RasterScratch,
     tile_out: &mut [u32; TILE_PIXELS],
 ) {
-    if edges.is_empty() || (color >> 24) == 0 {
+    if edges.is_empty() {
+        return;
+    }
+    // Inside a knockout group, an object with alpha == 0 still knocks out its shape!
+    if (color >> 24) == 0 && !scratch.active_is_knockout {
         return;
     }
 
@@ -1753,7 +2670,7 @@ fn rasterize_edges_to_tile(
             core::mem::swap(&mut y0, &mut y1);
             -1.0f32
         };
-        if y1 <= 0.0 || y0 >= tile_f {
+        if y1 <= 0.0 || y0 >= tile_f || (x0 >= tile_f && x1 >= tile_f) {
             continue;
         }
         let inv_slope = (x1 - x0) / (y1 - y0);
@@ -1776,37 +2693,73 @@ fn rasterize_edges_to_tile(
     }
 
     for ry in min_y..max_y {
-        let winding_left = accumulate_scanline_edges_inner(
+        let (winding_left, row_lo, row_hi) = accumulate_scanline_edges_inner(
             &scratch.active,
             ry,
-            TILE_SIZE as i32,
+            tile_i,
             sorted,
             &mut scratch.area,
             &mut scratch.cover,
+            Some(&mut scratch.cross_count),
         );
 
-        let mut acc = winding_left;
         let mut nz_lo = TILE_SIZE;
         let mut nz_hi = 0usize;
-        for x in 0..TILE_SIZE {
-            let winding = acc + scratch.area[x];
-            acc += scratch.cover[x];
-            let cov = match fill_rule {
-                FillRule::NonZero => winding.abs().min(1.0),
-                FillRule::EvenOdd => {
-                    let w = winding.abs();
-                    let m = w - 2.0 * (w * 0.5).floor();
-                    if m > 1.0 { 2.0 - m } else { m }.clamp(0.0, 1.0)
-                }
-            };
-            let q = (cov * 255.0 + 0.5) as u8;
-            scratch.cov_row[x] = q;
-            if q != 0 {
-                if x < nz_lo {
-                    nz_lo = x;
-                }
-                nz_hi = x + 1;
+        if row_lo >= row_hi {
+            let q = fill_rule_cov_u8(winding_left, fill_rule);
+            if q == 0 {
+                continue;
             }
+            scratch.cov_row.fill(q);
+            nz_lo = 0;
+            nz_hi = TILE_SIZE;
+        } else {
+            let mut acc = winding_left;
+            if row_lo > 0 {
+                let q_pre = fill_rule_cov_u8(winding_left, fill_rule);
+                if q_pre != 0 {
+                    scratch.cov_row[0..row_lo].fill(q_pre);
+                    nz_lo = 0;
+                    nz_hi = row_lo;
+                }
+            }
+            for x in row_lo..row_hi {
+                let winding = acc + scratch.area[x];
+                acc += scratch.cover[x];
+                let q = if scratch.cross_count[x] >= 2 {
+                    let cov = exact_subpixel_coverage_pixel(
+                        &scratch.active,
+                        x,
+                        ry,
+                        sorted,
+                        fill_rule,
+                        &mut scratch.sub_cross,
+                    );
+                    (cov * 255.0 + 0.5) as u8
+                } else {
+                    fill_rule_cov_u8(winding, fill_rule)
+                };
+                scratch.cov_row[x] = q;
+                if q != 0 {
+                    if x < nz_lo {
+                        nz_lo = x;
+                    }
+                    nz_hi = x + 1;
+                }
+            }
+            if row_hi < TILE_SIZE {
+                let q_suf = fill_rule_cov_u8(acc, fill_rule);
+                if q_suf != 0 {
+                    scratch.cov_row[row_hi..TILE_SIZE].fill(q_suf);
+                    if nz_lo == TILE_SIZE {
+                        nz_lo = row_hi;
+                    }
+                    nz_hi = TILE_SIZE;
+                }
+            }
+            scratch.area[row_lo..row_hi].fill(0.0);
+            scratch.cover[row_lo..row_hi].fill(0.0);
+            scratch.cross_count[row_lo..row_hi].fill(0);
         }
 
         if nz_lo < nz_hi {
@@ -1817,22 +2770,193 @@ fn rasterize_edges_to_tile(
                     &scratch.clip_mask[row_start + nz_lo..row_start + nz_hi],
                 );
             }
-            blend_coverage_mode(
+            if use_smask {
+                simd_asm::apply_clip_mask(
+                    &mut scratch.cov_row[nz_lo..nz_hi],
+                    &scratch.smask_buf[row_start + nz_lo..row_start + nz_hi],
+                );
+            }
+            blend_coverage_row_into_active(
                 &mut tile_out[row_start + nz_lo..row_start + nz_hi],
+                row_start + nz_lo,
                 &scratch.cov_row[nz_lo..nz_hi],
                 color,
                 blend_mode,
+                scratch.active_knockout_init.as_deref(),
+                scratch.active_group_alpha.as_deref_mut(),
+                scratch.active_is_non_isolated,
+                scratch.active_is_knockout,
             );
         }
     }
 }
 
+/// Rasterizes `edges` into a full `TILE_PIXELS` 8-bit coverage buffer (clipped by `clip_mask`
+/// and `smask_buf` when active), using exact 4-sub-scanline opposite-winding resolution.
+fn rasterize_edges_to_cov_buf(
+    edges: &[[f32; 4]],
+    fill_rule: FillRule,
+    use_clip: bool,
+    use_smask: bool,
+    scratch: &mut RasterScratch,
+    out_cov: &mut [u8; TILE_PIXELS],
+) -> bool {
+    out_cov.fill(0);
+    if edges.is_empty() {
+        return false;
+    }
+    let tile_f = TILE_SIZE as f32;
+    let tile_i = TILE_SIZE as i32;
+    scratch.active.clear();
+    let mut min_y = tile_i;
+    let mut max_y = 0i32;
+
+    for e in edges {
+        let mut x0 = e[0];
+        let mut y0 = e[1];
+        let mut x1 = e[2];
+        let mut y1 = e[3];
+        if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+            continue;
+        }
+        if (y1 - y0).abs() <= 1e-6 {
+            continue;
+        }
+        let dir = if y1 > y0 {
+            1.0f32
+        } else {
+            core::mem::swap(&mut x0, &mut x1);
+            core::mem::swap(&mut y0, &mut y1);
+            -1.0f32
+        };
+        if y1 <= 0.0 || y0 >= tile_f || (x0 >= tile_f && x1 >= tile_f) {
+            continue;
+        }
+        let inv_slope = (x1 - x0) / (y1 - y0);
+        if !inv_slope.is_finite() {
+            continue;
+        }
+        min_y = min_y.min((y0.floor() as i32).clamp(0, tile_i));
+        max_y = max_y.max((y1.ceil() as i32).clamp(0, tile_i));
+        scratch.active.push([x0, y0, y1, inv_slope, dir]);
+    }
+    if scratch.active.is_empty() || min_y >= max_y {
+        return false;
+    }
+    let sorted = scratch.active.len() > 256;
+    if sorted {
+        scratch
+            .active
+            .sort_unstable_by(|a, b| a[1].total_cmp(&b[1]));
+    }
+
+    let mut any_nz = false;
+    for ry in min_y..max_y {
+        let (winding_left, row_lo, row_hi) = accumulate_scanline_edges_inner(
+            &scratch.active,
+            ry,
+            tile_i,
+            sorted,
+            &mut scratch.area,
+            &mut scratch.cover,
+            Some(&mut scratch.cross_count),
+        );
+        let row_start = (ry as usize) * TILE_SIZE;
+        let dst_row = &mut out_cov[row_start..row_start + TILE_SIZE];
+        let mut row_nz = false;
+        if row_lo >= row_hi {
+            let q = fill_rule_cov_u8(winding_left, fill_rule);
+            if q != 0 {
+                dst_row.fill(q);
+                row_nz = true;
+            }
+        } else {
+            let mut acc = winding_left;
+            if row_lo > 0 {
+                let q_pre = fill_rule_cov_u8(winding_left, fill_rule);
+                if q_pre != 0 {
+                    dst_row[0..row_lo].fill(q_pre);
+                    row_nz = true;
+                }
+            }
+            for x in row_lo..row_hi {
+                let winding = acc + scratch.area[x];
+                acc += scratch.cover[x];
+                let q = if scratch.cross_count[x] >= 2 {
+                    let cov = exact_subpixel_coverage_pixel(
+                        &scratch.active,
+                        x,
+                        ry,
+                        sorted,
+                        fill_rule,
+                        &mut scratch.sub_cross,
+                    );
+                    (cov * 255.0 + 0.5) as u8
+                } else {
+                    fill_rule_cov_u8(winding, fill_rule)
+                };
+                dst_row[x] = q;
+                if q != 0 {
+                    row_nz = true;
+                }
+            }
+            if row_hi < TILE_SIZE {
+                let q_suf = fill_rule_cov_u8(acc, fill_rule);
+                if q_suf != 0 {
+                    dst_row[row_hi..TILE_SIZE].fill(q_suf);
+                    row_nz = true;
+                }
+            }
+            scratch.area[row_lo..row_hi].fill(0.0);
+            scratch.cover[row_lo..row_hi].fill(0.0);
+            scratch.cross_count[row_lo..row_hi].fill(0);
+        }
+        if row_nz {
+            if use_clip {
+                simd_asm::apply_clip_mask(
+                    dst_row,
+                    &scratch.clip_mask[row_start..row_start + TILE_SIZE],
+                );
+            }
+            if use_smask {
+                simd_asm::apply_clip_mask(
+                    dst_row,
+                    &scratch.smask_buf[row_start..row_start + TILE_SIZE],
+                );
+            }
+            if dst_row.iter().any(|&v| v != 0) {
+                any_nz = true;
+            }
+        }
+    }
+    any_nz
+}
+
+#[cfg(test)]
 fn fill_axis_aligned_rect(
     rx0: f32,
     ry0: f32,
     rx1: f32,
     ry1: f32,
     color: u32,
+    tile_out: &mut [u32; TILE_PIXELS],
+) {
+    fill_axis_aligned_rect_active(
+        rx0, ry0, rx1, ry1, color, None, None, false, false, tile_out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_axis_aligned_rect_active(
+    rx0: f32,
+    ry0: f32,
+    rx1: f32,
+    ry1: f32,
+    color: u32,
+    knockout_init: Option<&[u32; TILE_PIXELS]>,
+    mut group_alpha: Option<&mut [f32; TILE_PIXELS]>,
+    is_non_isolated: bool,
+    is_knockout: bool,
     tile_out: &mut [u32; TILE_PIXELS],
 ) {
     let tile_f = TILE_SIZE as f32;
@@ -1850,7 +2974,7 @@ fn fill_axis_aligned_rect(
         u16::from(c[2]),
         u16::from(c[3]),
     );
-    if ca == 0 {
+    if ca == 0 && !is_knockout {
         return;
     }
 
@@ -1860,6 +2984,37 @@ fn fill_axis_aligned_rect(
     let x_end = (x1.ceil() as usize).min(TILE_SIZE);
     let ix0 = x0.ceil() as usize;
     let ix1 = (x1.floor() as usize).min(TILE_SIZE);
+
+    if is_knockout || is_non_isolated {
+        for py in y_start..y_end {
+            let cov_y = (((py + 1) as f32).min(y1) - (py as f32).max(y0)).clamp(0.0, 1.0);
+            if cov_y <= 0.0 {
+                continue;
+            }
+            let row_base = py * TILE_SIZE;
+            for px in x_start..x_end {
+                let cov_x = (((px + 1) as f32).min(x1) - (px as f32).max(x0)).clamp(0.0, 1.0);
+                if cov_x > 0.0 {
+                    let q = ((cov_x * cov_y * 255.0 + 0.5) as u8).max(1);
+                    blend_single_pixel_into_active(
+                        tile_out,
+                        row_base + px,
+                        c[0],
+                        c[1],
+                        c[2],
+                        c[3],
+                        q,
+                        BlendMode::Normal,
+                        knockout_init,
+                        group_alpha.as_deref_mut(),
+                        is_non_isolated,
+                        is_knockout,
+                    );
+                }
+            }
+        }
+        return;
+    }
 
     for py in y_start..y_end {
         let cov_y = (((py + 1) as f32).min(y1) - (py as f32).max(y0)).clamp(0.0, 1.0);
@@ -1872,8 +3027,8 @@ fn fill_axis_aligned_rect(
         if !full_row || ix0 >= ix1 {
             for px in x_start..x_end {
                 let cov_x = (((px + 1) as f32).min(x1) - (px as f32).max(x0)).clamp(0.0, 1.0);
-                let q = (cov_x * cov_y * 255.0 + 0.5) as u16;
-                if q > 0 {
+                if cov_x > 0.0 {
+                    let q = ((cov_x * cov_y * 255.0 + 0.5) as u16).max(1);
                     let eff_a = div255_u16(ca * q);
                     let dst = &mut tile_out[row_base + px];
                     *dst = blend_pixel_u16(sr, sg, sb, eff_a, *dst);
@@ -1906,6 +3061,1828 @@ fn fill_axis_aligned_rect(
                     let dst = &mut tile_out[row_base + px];
                     *dst = blend_pixel_u16(sr, sg, sb, eff_a, *dst);
                 }
+            }
+        }
+    }
+}
+
+/// Evaluates a single Type 1/2/3 shading pixel into `tile_out[dst_i]`, respecting optional
+/// background color for pixels outside the shading domain/bbox.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn mesh_plane_grads(
+    v0: f64,
+    v1: f64,
+    v2: f64,
+    dx10: f64,
+    dy10: f64,
+    dx20: f64,
+    dy20: f64,
+    inv_area2: f64,
+) -> (f64, f64) {
+    let dv1 = v1 - v0;
+    let dv2 = v2 - v0;
+    let dv_dx = (dv1 * dy20 - dv2 * dy10) * inv_area2;
+    let dv_dy = (dv2 * dx10 - dv1 * dx20) * inv_area2;
+    (dv_dx, dv_dy)
+}
+
+#[inline]
+fn q16_clamp_i32(v: f64) -> i32 {
+    if !v.is_finite() {
+        return 0;
+    }
+    v.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32
+}
+
+/// Maps a PDF-space `[x0, y0, x1, y1]` bounding box through `matrix` and `view`
+/// into clamped integer tile-local pixel bounds `(ix0, iy0, ix1, iy1)`.
+/// Returns `None` if the bbox is non-finite or does not intersect the tile.
+#[inline]
+fn map_bbox_to_tile(
+    bb: [f32; 4],
+    matrix: Matrix2D,
+    view: TileView,
+) -> Option<(i32, i32, i32, i32)> {
+    let tile_i = TILE_SIZE as i32;
+    let (p0x, p0y) = matrix.transform_point(bb[0], bb[1]);
+    let (p1x, p1y) = matrix.transform_point(bb[2], bb[1]);
+    let (p2x, p2y) = matrix.transform_point(bb[2], bb[3]);
+    let (p3x, p3y) = matrix.transform_point(bb[0], bb[3]);
+    let x0 = view.map_x(p0x);
+    let y0 = view.map_y(p0y);
+    let x1 = view.map_x(p1x);
+    let y1 = view.map_y(p1y);
+    let x2 = view.map_x(p2x);
+    let y2 = view.map_y(p2y);
+    let x3 = view.map_x(p3x);
+    let y3 = view.map_y(p3y);
+    let bx0 = x0.min(x1).min(x2).min(x3);
+    let bx1 = x0.max(x1).max(x2).max(x3);
+    let by0 = y0.min(y1).min(y2).min(y3);
+    let by1 = y0.max(y1).max(y2).max(y3);
+    if !bx0.is_finite() || !bx1.is_finite() || !by0.is_finite() || !by1.is_finite() {
+        return None;
+    }
+    let ix0 = (bx0.floor() as i32).max(0);
+    let ix1 = (bx1.ceil() as i32).min(tile_i);
+    let iy0 = (by0.floor() as i32).max(0);
+    let iy1 = (by1.ceil() as i32).min(tile_i);
+    if ix0 >= ix1 || iy0 >= iy1 {
+        None
+    } else {
+        Some((ix0, iy0, ix1, iy1))
+    }
+}
+
+/// Rasterizes a Type 4/5/6/7 triangulated mesh shading draw with watertight
+/// 28.4 fixed-point top-left edge equations and Q16.16 Gouraud spans.
+#[allow(clippy::too_many_arguments)]
+fn render_mesh_draw(
+    meshes: &MeshSoA,
+    mesh_idx: u32,
+    matrix: Matrix2D,
+    view: TileView,
+    cov_mask: &[u8; TILE_PIXELS],
+    cov_opaque: bool,
+    base_alpha: u8,
+    blend_mode: BlendMode,
+    scratch: &mut RasterScratch,
+    tile_out: &mut [u32; TILE_PIXELS],
+) {
+    let Some(draw) = meshes.draws.get(mesh_idx as usize) else {
+        return;
+    };
+    let draw_alpha_f = if draw.alpha.is_finite() {
+        draw.alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let draw_alpha_u8 = (draw_alpha_f * 255.0).round() as u8;
+    let eff_draw_alpha = div255_u16(u16::from(draw_alpha_u8) * u16::from(base_alpha)) as u8;
+    if eff_draw_alpha == 0 && !scratch.active_is_knockout {
+        return;
+    }
+
+    let tile_i = TILE_SIZE as i32;
+    let Some((draw_ix0, draw_iy0, draw_ix1, draw_iy1)) = map_bbox_to_tile(draw.bbox, matrix, view)
+    else {
+        return;
+    };
+
+    let (mb_ix0, mb_iy0, mb_ix1, mb_iy1) = if let Some(mbb) = draw.mesh_bbox {
+        let Some((x0, y0, x1, y1)) = map_bbox_to_tile(mbb, matrix, view) else {
+            return;
+        };
+        (
+            draw_ix0.max(x0).max(0),
+            draw_iy0.max(y0).max(0),
+            draw_ix1.min(x1).min(tile_i),
+            draw_iy1.min(y1).min(tile_i),
+        )
+    } else {
+        (0, 0, tile_i, tile_i)
+    };
+    if mb_ix0 >= mb_ix1 || mb_iy0 >= mb_iy1 {
+        return;
+    }
+
+    // Fill optional shading background inside tile ∩ mesh_bbox before triangles.
+    if let Some(bg_px) = draw.background {
+        let [br, bgc, bb, ba] = bg_px.to_le_bytes();
+        let bg_alpha = div255_u16(u16::from(ba) * u16::from(eff_draw_alpha)) as u8;
+        if bg_alpha > 0 || scratch.active_is_knockout {
+            if cov_opaque
+                && blend_mode == BlendMode::Normal
+                && bg_alpha == 255
+                && !scratch.active_is_non_isolated
+                && !scratch.active_is_knockout
+            {
+                let opaque_bg = rgba8(br, bgc, bb, 255);
+                for py in mb_iy0..mb_iy1 {
+                    let row_off = (py as usize) * TILE_SIZE;
+                    tile_out[row_off + mb_ix0 as usize..row_off + mb_ix1 as usize].fill(opaque_bg);
+                }
+            } else {
+                for py in mb_iy0..mb_iy1 {
+                    let row_off = (py as usize) * TILE_SIZE;
+                    for px in mb_ix0..mb_ix1 {
+                        let dst_i = row_off + px as usize;
+                        let cv = cov_mask[dst_i];
+                        if cv == 0 {
+                            continue;
+                        }
+                        blend_single_pixel_into_active(
+                            tile_out,
+                            dst_i,
+                            br,
+                            bgc,
+                            bb,
+                            bg_alpha,
+                            cv,
+                            blend_mode,
+                            scratch.active_knockout_init.as_deref(),
+                            scratch.active_group_alpha.as_deref_mut(),
+                            scratch.active_is_non_isolated,
+                            scratch.active_is_knockout,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let start = draw.tri_start as usize;
+    let Some(end) = start.checked_add(draw.tri_count as usize) else {
+        return;
+    };
+    let Some(tris) = meshes.tris.get(start..end) else {
+        return;
+    };
+    if tris.is_empty() {
+        return;
+    }
+
+    let lut = if draw.use_lut {
+        let Some(l) = meshes.luts.get(draw.lut_idx as usize) else {
+            return;
+        };
+        Some(l)
+    } else {
+        None
+    };
+
+    let lut_opaque = lut.is_none_or(|l| l.iter().all(|&px| px.to_le_bytes()[3] == 255));
+    let fast_opaque = cov_opaque
+        && draw.clip_id == 0
+        && draw.smask_id == 0
+        && blend_mode == BlendMode::Normal
+        && eff_draw_alpha == 255
+        && !scratch.active_is_non_isolated
+        && !scratch.active_is_knockout
+        && lut_opaque;
+
+    let is_identity = matrix == Matrix2D::IDENTITY;
+    let min_x_f = mb_ix0 as f32;
+    let max_x_f = mb_ix1 as f32;
+    let min_y_f = mb_iy0 as f32;
+    let max_y_f = mb_iy1 as f32;
+    let mut span_buf = [0u32; TILE_SIZE];
+
+    for tri in tris {
+        let mut vx = [0.0f32; 3];
+        let mut vy = [0.0f32; 3];
+        let mut coords_ok = true;
+        for i in 0..3 {
+            let (px, py) = if is_identity {
+                (tri.x[i], tri.y[i])
+            } else {
+                matrix.transform_point(tri.x[i], tri.y[i])
+            };
+            let tx = view.map_x(px);
+            let ty = view.map_y(py);
+            if !tx.is_finite() || !ty.is_finite() || tx.abs() >= 1e7 || ty.abs() >= 1e7 {
+                coords_ok = false;
+                break;
+            }
+            vx[i] = tx;
+            vy[i] = ty;
+        }
+        if !coords_ok {
+            continue;
+        }
+
+        // Fast float bbox reject before fixed-point conversion.
+        let tx0 = vx[0].min(vx[1]).min(vx[2]);
+        let tx1 = vx[0].max(vx[1]).max(vx[2]);
+        let ty0 = vy[0].min(vy[1]).min(vy[2]);
+        let ty1 = vy[0].max(vy[1]).max(vy[2]);
+        if tx1 < min_x_f || tx0 > max_x_f || ty1 < min_y_f || ty0 > max_y_f {
+            continue;
+        }
+
+        // Snap tile-local coordinates to 28.4 fixed-point (i64).
+        let x0 = (f64::from(vx[0]) * 16.0).round() as i64;
+        let y0 = (f64::from(vy[0]) * 16.0).round() as i64;
+        let mut x1 = (f64::from(vx[1]) * 16.0).round() as i64;
+        let mut y1 = (f64::from(vy[1]) * 16.0).round() as i64;
+        let mut x2 = (f64::from(vx[2]) * 16.0).round() as i64;
+        let mut y2 = (f64::from(vy[2]) * 16.0).round() as i64;
+
+        let mut area2 =
+            i128::from(x1 - x0) * i128::from(y2 - y0) - i128::from(y1 - y0) * i128::from(x2 - x0);
+        if area2 == 0 {
+            continue;
+        }
+        let mut c = tri.c;
+        if area2 < 0 {
+            core::mem::swap(&mut x1, &mut x2);
+            core::mem::swap(&mut y1, &mut y2);
+            c.swap(1, 2);
+            area2 = -area2;
+        }
+
+        let min_y_fp = y0.min(y1).min(y2);
+        let max_y_fp = y0.max(y1).max(y2);
+        let py_start = (min_y_fp - 8 + 15).div_euclid(16).max(i64::from(mb_iy0)) as i32;
+        let py_end = ((max_y_fp - 8).div_euclid(16) + 1).min(i64::from(mb_iy1)) as i32;
+        if py_start >= py_end {
+            continue;
+        }
+
+        // Edge equations: E(sx, sy) + bias = dx*(sy - ya) - dy*(16*px + 8 - xa) + bias >= 0
+        // Rewrite as lhs - 16*dy*px >= 0, with lhs = dx*(sy - ya) - dy*(8 - xa) + bias.
+        let xs = [i128::from(x0), i128::from(x1), i128::from(x2)];
+        let ys = [i128::from(y0), i128::from(y1), i128::from(y2)];
+        let sy0 = i128::from(py_start) * 16 + 8;
+        let mut edx = [0i128; 3];
+        let mut edy = [0i128; 3];
+        let mut elhs = [0i128; 3];
+        for e in 0..3 {
+            let next = (e + 1) % 3;
+            let dx = xs[next] - xs[e];
+            let dy = ys[next] - ys[e];
+            let is_top_left = dy < 0 || (dy == 0 && dx > 0);
+            let bias = if is_top_left { 0i128 } else { -1i128 };
+            edx[e] = dx;
+            edy[e] = dy;
+            elhs[e] = dx * (sy0 - ys[e]) - dy * (8 - xs[e]) + bias;
+        }
+
+        // Barycentric plane gradients in f64 from snapped 28.4 vertices.
+        let fx0 = (x0 as f64) * (1.0 / 16.0);
+        let fy0 = (y0 as f64) * (1.0 / 16.0);
+        let dx10 = ((x1 - x0) as f64) * (1.0 / 16.0);
+        let dy10 = ((y1 - y0) as f64) * (1.0 / 16.0);
+        let dx20 = ((x2 - x0) as f64) * (1.0 / 16.0);
+        let dy20 = ((y2 - y0) as f64) * (1.0 / 16.0);
+        let inv_area2 = 256.0 / (area2 as f64);
+
+        if let Some(lut_table) = lut {
+            let t0 = f64::from(c[0] as i32);
+            let t1 = f64::from(c[1] as i32);
+            let t2 = f64::from(c[2] as i32);
+            let (dt_dx, dt_dy) = mesh_plane_grads(t0, t1, t2, dx10, dy10, dx20, dy20, inv_area2);
+            let dt_q16 = q16_clamp_i32(dt_dx);
+
+            for py in py_start..py_end {
+                let mut px_start = i128::from(mb_ix0);
+                let mut px_end = i128::from(mb_ix1);
+                let mut valid = true;
+                for e in 0..3 {
+                    let dy = edy[e];
+                    let lhs = elhs[e];
+                    if dy == 0 {
+                        if lhs < 0 {
+                            valid = false;
+                            break;
+                        }
+                    } else if dy > 0 {
+                        let max_px = lhs.div_euclid(16 * dy);
+                        px_end = px_end.min(max_px + 1);
+                    } else {
+                        let neg = -16 * dy;
+                        let min_px = (-lhs + neg - 1).div_euclid(neg);
+                        px_start = px_start.max(min_px);
+                    }
+                }
+                if valid && px_start < px_end {
+                    let xs_u = px_start as usize;
+                    let xe_u = px_end as usize;
+                    let span_len = xe_u - xs_u;
+                    let t_start = q16_clamp_i32(
+                        t0 + dt_dx * (xs_u as f64 + 0.5 - fx0) + dt_dy * (py as f64 + 0.5 - fy0),
+                    );
+                    let row_off = (py as usize) * TILE_SIZE;
+                    if fast_opaque {
+                        simd_asm::gouraud_lut_span_opaque(
+                            &mut tile_out[row_off + xs_u..row_off + xe_u],
+                            lut_table,
+                            t_start,
+                            dt_q16,
+                        );
+                    } else {
+                        simd_asm::gouraud_lut_span_opaque(
+                            &mut span_buf[..span_len],
+                            lut_table,
+                            t_start,
+                            dt_q16,
+                        );
+                        for (k, &s_px) in span_buf[..span_len].iter().enumerate() {
+                            let dst_i = row_off + xs_u + k;
+                            let cv = cov_mask[dst_i];
+                            if cv == 0 {
+                                continue;
+                            }
+                            let [sr, sg, sb, sa] = s_px.to_le_bytes();
+                            let eff_a = div255_u16(u16::from(sa) * u16::from(eff_draw_alpha)) as u8;
+                            blend_single_pixel_into_active(
+                                tile_out,
+                                dst_i,
+                                sr,
+                                sg,
+                                sb,
+                                eff_a,
+                                cv,
+                                blend_mode,
+                                scratch.active_knockout_init.as_deref(),
+                                scratch.active_group_alpha.as_deref_mut(),
+                                scratch.active_is_non_isolated,
+                                scratch.active_is_knockout,
+                            );
+                        }
+                    }
+                }
+                for e in 0..3 {
+                    elhs[e] += 16 * edx[e];
+                }
+            }
+        } else {
+            let [r0, g0, b0, _] = c[0].to_le_bytes();
+            let [r1, g1, b1, _] = c[1].to_le_bytes();
+            let [r2, g2, b2, _] = c[2].to_le_bytes();
+            let r0_q = f64::from(r0) * 65536.0;
+            let g0_q = f64::from(g0) * 65536.0;
+            let b0_q = f64::from(b0) * 65536.0;
+            let (dr_dx, dr_dy) = mesh_plane_grads(
+                r0_q,
+                f64::from(r1) * 65536.0,
+                f64::from(r2) * 65536.0,
+                dx10,
+                dy10,
+                dx20,
+                dy20,
+                inv_area2,
+            );
+            let (dg_dx, dg_dy) = mesh_plane_grads(
+                g0_q,
+                f64::from(g1) * 65536.0,
+                f64::from(g2) * 65536.0,
+                dx10,
+                dy10,
+                dx20,
+                dy20,
+                inv_area2,
+            );
+            let (db_dx, db_dy) = mesh_plane_grads(
+                b0_q,
+                f64::from(b1) * 65536.0,
+                f64::from(b2) * 65536.0,
+                dx10,
+                dy10,
+                dx20,
+                dy20,
+                inv_area2,
+            );
+            let dr_q16 = q16_clamp_i32(dr_dx);
+            let dg_q16 = q16_clamp_i32(dg_dx);
+            let db_q16 = q16_clamp_i32(db_dx);
+
+            for py in py_start..py_end {
+                let mut px_start = i128::from(mb_ix0);
+                let mut px_end = i128::from(mb_ix1);
+                let mut valid = true;
+                for e in 0..3 {
+                    let dy = edy[e];
+                    let lhs = elhs[e];
+                    if dy == 0 {
+                        if lhs < 0 {
+                            valid = false;
+                            break;
+                        }
+                    } else if dy > 0 {
+                        let max_px = lhs.div_euclid(16 * dy);
+                        px_end = px_end.min(max_px + 1);
+                    } else {
+                        let neg = -16 * dy;
+                        let min_px = (-lhs + neg - 1).div_euclid(neg);
+                        px_start = px_start.max(min_px);
+                    }
+                }
+                if valid && px_start < px_end {
+                    let xs_u = px_start as usize;
+                    let xe_u = px_end as usize;
+                    let span_len = xe_u - xs_u;
+                    let ox = xs_u as f64 + 0.5 - fx0;
+                    let oy = py as f64 + 0.5 - fy0;
+                    let r_start = q16_clamp_i32(r0_q + dr_dx * ox + dr_dy * oy);
+                    let g_start = q16_clamp_i32(g0_q + dg_dx * ox + dg_dy * oy);
+                    let b_start = q16_clamp_i32(b0_q + db_dx * ox + db_dy * oy);
+                    let row_off = (py as usize) * TILE_SIZE;
+                    if fast_opaque {
+                        simd_asm::gouraud_rgb_span_opaque(
+                            &mut tile_out[row_off + xs_u..row_off + xe_u],
+                            r_start,
+                            dr_q16,
+                            g_start,
+                            dg_q16,
+                            b_start,
+                            db_q16,
+                        );
+                    } else {
+                        simd_asm::gouraud_rgb_span_opaque(
+                            &mut span_buf[..span_len],
+                            r_start,
+                            dr_q16,
+                            g_start,
+                            dg_q16,
+                            b_start,
+                            db_q16,
+                        );
+                        for (k, &s_px) in span_buf[..span_len].iter().enumerate() {
+                            let dst_i = row_off + xs_u + k;
+                            let cv = cov_mask[dst_i];
+                            if cv == 0 {
+                                continue;
+                            }
+                            let [sr, sg, sb, _] = s_px.to_le_bytes();
+                            blend_single_pixel_into_active(
+                                tile_out,
+                                dst_i,
+                                sr,
+                                sg,
+                                sb,
+                                eff_draw_alpha,
+                                cv,
+                                blend_mode,
+                                scratch.active_knockout_init.as_deref(),
+                                scratch.active_group_alpha.as_deref_mut(),
+                                scratch.active_is_non_isolated,
+                                scratch.active_is_knockout,
+                            );
+                        }
+                    }
+                }
+                for e in 0..3 {
+                    elhs[e] += 16 * edx[e];
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_shading_draw_to_premul(
+    draw: &ShadingDraw,
+    lut: &[u32; 256],
+    func_entry: Option<&ShadingFuncEntry>,
+    meshes: &MeshSoA,
+    matrix: Matrix2D,
+    view: TileView,
+    cov_mask: &[u8; TILE_PIXELS],
+    base_alpha: u8,
+    blend_mode: BlendMode,
+    scratch: &mut RasterScratch,
+    tile_out: &mut [u32; TILE_PIXELS],
+) {
+    if let ShadingKind::Mesh { mesh_idx } = draw.kind {
+        let eff_base_alpha = div255_u16(u16::from(draw.alpha) * u16::from(base_alpha)) as u8;
+        render_mesh_draw(
+            meshes,
+            mesh_idx,
+            matrix,
+            view,
+            cov_mask,
+            false,
+            eff_base_alpha,
+            blend_mode,
+            scratch,
+            tile_out,
+        );
+        return;
+    }
+    let eff_draw_alpha = div255_u16(u16::from(draw.alpha) * u16::from(base_alpha)) as u8;
+    if eff_draw_alpha == 0 && !scratch.active_is_knockout {
+        return;
+    }
+    let tile_i = TILE_SIZE as i32;
+    let (mut ix0, mut iy0, mut ix1, mut iy1) = (0i32, 0i32, tile_i, tile_i);
+    if let Some(bb) = draw.bbox {
+        let (p0x, p0y) = matrix.transform_point(bb[0], bb[1]);
+        let (p1x, p1y) = matrix.transform_point(bb[2], bb[1]);
+        let (p2x, p2y) = matrix.transform_point(bb[2], bb[3]);
+        let (p3x, p3y) = matrix.transform_point(bb[0], bb[3]);
+        let bx0 = view
+            .map_x(p0x)
+            .min(view.map_x(p1x))
+            .min(view.map_x(p2x))
+            .min(view.map_x(p3x));
+        let bx1 = view
+            .map_x(p0x)
+            .max(view.map_x(p1x))
+            .max(view.map_x(p2x))
+            .max(view.map_x(p3x));
+        let by0 = view
+            .map_y(p0y)
+            .min(view.map_y(p1y))
+            .min(view.map_y(p2y))
+            .min(view.map_y(p3y));
+        let by1 = view
+            .map_y(p0y)
+            .max(view.map_y(p1y))
+            .max(view.map_y(p2y))
+            .max(view.map_y(p3y));
+        if bx0.is_finite() && bx1.is_finite() && by0.is_finite() && by1.is_finite() {
+            ix0 = (bx0.floor() as i32).max(0);
+            ix1 = (bx1.ceil() as i32).min(tile_i);
+            iy0 = (by0.floor() as i32).max(0);
+            iy1 = (by1.ceil() as i32).min(tile_i);
+        }
+    }
+
+    let bg = draw.background;
+    if ix0 >= ix1 || iy0 >= iy1 {
+        if let Some(bg_px) = bg {
+            let [br, bgc, bb, _] = bg_px.to_le_bytes();
+            for (i, &cv) in cov_mask.iter().enumerate() {
+                if cv == 0 {
+                    continue;
+                }
+                blend_single_pixel_into_active(
+                    tile_out,
+                    i,
+                    br,
+                    bgc,
+                    bb,
+                    eff_draw_alpha,
+                    cv,
+                    blend_mode,
+                    scratch.active_knockout_init.as_deref(),
+                    scratch.active_group_alpha.as_deref_mut(),
+                    scratch.active_is_non_isolated,
+                    scratch.active_is_knockout,
+                );
+            }
+        }
+        return;
+    }
+
+    // Fill background outside shading bbox if present.
+    if let Some(bg_px) = bg
+        && (ix0 > 0 || iy0 > 0 || ix1 < tile_i || iy1 < tile_i)
+    {
+        let [br, bgc, bb, _] = bg_px.to_le_bytes();
+        for py in 0..tile_i {
+            let row_base = (py as usize) * TILE_SIZE;
+            for px in 0..tile_i {
+                if px >= ix0 && px < ix1 && py >= iy0 && py < iy1 {
+                    continue;
+                }
+                let dst_i = row_base + px as usize;
+                let cv = cov_mask[dst_i];
+                if cv == 0 {
+                    continue;
+                }
+                blend_single_pixel_into_active(
+                    tile_out,
+                    dst_i,
+                    br,
+                    bgc,
+                    bb,
+                    eff_draw_alpha,
+                    cv,
+                    blend_mode,
+                    scratch.active_knockout_init.as_deref(),
+                    scratch.active_group_alpha.as_deref_mut(),
+                    scratch.active_is_non_isolated,
+                    scratch.active_is_knockout,
+                );
+            }
+        }
+    }
+
+    match draw.kind {
+        ShadingKind::FunctionBased {
+            inv_matrix, domain, ..
+        } => {
+            let Some(entry) = func_entry else {
+                return;
+            };
+            if entry.funcs.is_empty() {
+                return;
+            }
+            let total_inv = if matrix == Matrix2D::IDENTITY {
+                inv_matrix
+            } else if let Some(mat_inv) = matrix.invert() {
+                mat_inv.concat(inv_matrix)
+            } else {
+                inv_matrix
+            };
+            let inv_zoom = 1.0 / view.zoom;
+            let tx_off = (view.tile_x as f32) * (TILE_SIZE as f32);
+            let ty_off = (view.tile_y as f32) * (TILE_SIZE as f32);
+            let mut comp_buf = [0.0f32; 16];
+            let mut ps_budget: usize = 4_000_000;
+            'rows: for py in iy0..iy1 {
+                let uy = view.page_height - (py as f32 + 0.5 + ty_off) * inv_zoom + view.media_y0;
+                let row_base = (py as usize) * TILE_SIZE;
+                for px in ix0..ix1 {
+                    if ps_budget == 0 {
+                        break 'rows;
+                    }
+                    let dst_i = row_base + px as usize;
+                    let cv = cov_mask[dst_i];
+                    if cv == 0 {
+                        continue;
+                    }
+                    let ux = (px as f32 + 0.5 + tx_off) * inv_zoom + view.media_x0;
+                    let (u, v) = total_inv.transform_point(ux, uy);
+                    let rgb = if u < domain[0] || u > domain[1] || v < domain[2] || v > domain[3] {
+                        bg.map(|p| {
+                            let [r, g, b, _] = p.to_le_bytes();
+                            [r, g, b]
+                        })
+                    } else {
+                        let mut ncomp = 0usize;
+                        if entry.funcs.len() == 1 {
+                            ncomp = entry.funcs[0].eval_budgeted(
+                                &[u, v],
+                                &mut comp_buf,
+                                &mut ps_budget,
+                            );
+                        } else {
+                            for f in &entry.funcs {
+                                if ncomp >= comp_buf.len() || ps_budget == 0 {
+                                    break;
+                                }
+                                let mut tmp = [0.0f32; 4];
+                                let got = f.eval_budgeted(&[u, v], &mut tmp, &mut ps_budget);
+                                if got > 0 {
+                                    comp_buf[ncomp] = tmp[0];
+                                    ncomp += 1;
+                                }
+                            }
+                        }
+                        entry.cs.eval_to_rgb(&comp_buf[..ncomp])
+                    };
+                    let Some([r, g, b]) = rgb else {
+                        continue;
+                    };
+                    blend_single_pixel_into_active(
+                        tile_out,
+                        dst_i,
+                        r,
+                        g,
+                        b,
+                        eff_draw_alpha,
+                        cv,
+                        blend_mode,
+                        scratch.active_knockout_init.as_deref(),
+                        scratch.active_group_alpha.as_deref_mut(),
+                        scratch.active_is_non_isolated,
+                        scratch.active_is_knockout,
+                    );
+                }
+            }
+        }
+        ShadingKind::Axial {
+            x0,
+            y0,
+            x1,
+            y1,
+            extend0,
+            extend1,
+            ..
+        } => {
+            let (wx0, wy0) = matrix.transform_point(x0, y0);
+            let (wx1, wy1) = matrix.transform_point(x1, y1);
+            let tx0 = view.map_x(wx0);
+            let ty0 = view.map_y(wy0);
+            let tx1 = view.map_x(wx1);
+            let ty1 = view.map_y(wy1);
+            let dx = tx1 - tx0;
+            let dy = ty1 - ty0;
+            let len_sq = dx * dx + dy * dy;
+            if !len_sq.is_finite() || len_sq <= 1e-8 {
+                if let Some(bg_px) = bg {
+                    let [br, bgc, bb, _] = bg_px.to_le_bytes();
+                    for py in iy0..iy1 {
+                        let row_base = (py as usize) * TILE_SIZE;
+                        for px in ix0..ix1 {
+                            let dst_i = row_base + px as usize;
+                            let cv = cov_mask[dst_i];
+                            if cv != 0 {
+                                blend_single_pixel_into_active(
+                                    tile_out,
+                                    dst_i,
+                                    br,
+                                    bgc,
+                                    bb,
+                                    eff_draw_alpha,
+                                    cv,
+                                    blend_mode,
+                                    scratch.active_knockout_init.as_deref(),
+                                    scratch.active_group_alpha.as_deref_mut(),
+                                    scratch.active_is_non_isolated,
+                                    scratch.active_is_knockout,
+                                );
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            let inv_len_sq = 1.0 / len_sq;
+            let dt = dx * inv_len_sq;
+            let bg_rgb = bg.map(|p| {
+                let [r, g, b, _] = p.to_le_bytes();
+                [r, g, b]
+            });
+
+            for py in iy0..iy1 {
+                let y = py as f32 + 0.5;
+                let base_y = (y - ty0) * dy * inv_len_sq;
+                let row_base = (py as usize) * TILE_SIZE;
+                if bg_rgb.is_none() && (!extend0 || !extend1) {
+                    let t_start = ((ix0 as f32 + 0.5) - tx0) * dt + base_y;
+                    let mut xs = ix0;
+                    let mut xe = ix1;
+                    if dt.abs() <= 1e-8 {
+                        if (!extend0 && t_start < 0.0) || (!extend1 && t_start > 1.0) {
+                            continue;
+                        }
+                    } else {
+                        let mut lo = f32::NEG_INFINITY;
+                        let mut hi = f32::INFINITY;
+                        let x_at_0 = tx0 - base_y / dt;
+                        let x_at_1 = x_at_0 + 1.0 / dt;
+                        if dt > 0.0 {
+                            if !extend0 {
+                                lo = x_at_0;
+                            }
+                            if !extend1 {
+                                hi = x_at_1;
+                            }
+                        } else {
+                            if !extend1 {
+                                lo = x_at_1;
+                            }
+                            if !extend0 {
+                                hi = x_at_0;
+                            }
+                        }
+                        xs = xs.max(lo.floor() as i32);
+                        xe = xe.min(hi.ceil() as i32);
+                        if xs >= xe {
+                            continue;
+                        }
+                    }
+                    let span_len = (xe - xs) as usize;
+                    let t_xs = ((xs as f32 + 0.5) - tx0) * dt + base_y;
+                    simd_asm::eval_axial_shading_row(
+                        &mut scratch.img_row[..span_len],
+                        lut,
+                        t_xs,
+                        dt,
+                    );
+                    let row_xs = row_base + (xs as usize);
+                    for k in 0..span_len {
+                        let dst_i = row_xs + k;
+                        let cv = cov_mask[dst_i];
+                        if cv == 0 {
+                            continue;
+                        }
+                        let [r, g, b, _] = scratch.img_row[k].to_le_bytes();
+                        blend_single_pixel_into_active(
+                            tile_out,
+                            dst_i,
+                            r,
+                            g,
+                            b,
+                            eff_draw_alpha,
+                            cv,
+                            blend_mode,
+                            scratch.active_knockout_init.as_deref(),
+                            scratch.active_group_alpha.as_deref_mut(),
+                            scratch.active_is_non_isolated,
+                            scratch.active_is_knockout,
+                        );
+                    }
+                } else {
+                    for px in ix0..ix1 {
+                        let dst_i = row_base + px as usize;
+                        let cv = cov_mask[dst_i];
+                        if cv == 0 {
+                            continue;
+                        }
+                        let t = ((px as f32 + 0.5) - tx0) * dt + base_y;
+                        let rgb = if (!extend0 && t < 0.0) || (!extend1 && t > 1.0) {
+                            bg_rgb
+                        } else {
+                            let idx = (t.clamp(0.0, 1.0) * 255.0).round_ties_even() as usize;
+                            let [r, g, b, _] = lut[idx.min(255)].to_le_bytes();
+                            Some([r, g, b])
+                        };
+                        let Some([r, g, b]) = rgb else {
+                            continue;
+                        };
+                        blend_single_pixel_into_active(
+                            tile_out,
+                            dst_i,
+                            r,
+                            g,
+                            b,
+                            eff_draw_alpha,
+                            cv,
+                            blend_mode,
+                            scratch.active_knockout_init.as_deref(),
+                            scratch.active_group_alpha.as_deref_mut(),
+                            scratch.active_is_non_isolated,
+                            scratch.active_is_knockout,
+                        );
+                    }
+                }
+            }
+        }
+        ShadingKind::Radial {
+            x0,
+            y0,
+            r0,
+            x1,
+            y1,
+            r1,
+            extend0,
+            extend1,
+            ..
+        } => {
+            let (wx0, wy0) = matrix.transform_point(x0, y0);
+            let (wx1, wy1) = matrix.transform_point(x1, y1);
+            let tx0 = view.map_x(wx0);
+            let ty0 = view.map_y(wy0);
+            let tx1 = view.map_x(wx1);
+            let ty1 = view.map_y(wy1);
+            let m_scale = matrix.scale_factor();
+            let tr0 = r0 * m_scale * view.zoom;
+            let tr1 = r1 * m_scale * view.zoom;
+            let cdx = tx1 - tx0;
+            let cdy = ty1 - ty0;
+            let dr = tr1 - tr0;
+            let a_q = cdx * cdx + cdy * cdy - dr * dr;
+            let is_valid =
+                |s: f32| tr0 + s * dr >= 0.0 && (s >= 0.0 || extend0) && (s <= 1.0 || extend1);
+            let bg_rgb = bg.map(|p| {
+                let [r, g, b, _] = p.to_le_bytes();
+                [r, g, b]
+            });
+
+            for py in iy0..iy1 {
+                let y = py as f32 + 0.5;
+                let py0 = y - ty0;
+                let row_base = (py as usize) * TILE_SIZE;
+                for px in ix0..ix1 {
+                    let dst_i = row_base + px as usize;
+                    let cv = cov_mask[dst_i];
+                    if cv == 0 {
+                        continue;
+                    }
+                    let x = px as f32 + 0.5;
+                    let px0 = x - tx0;
+                    let b_q = -2.0 * (px0 * cdx + py0 * cdy + tr0 * dr);
+                    let c_q = px0 * px0 + py0 * py0 - tr0 * tr0;
+
+                    let s_opt = if a_q.abs() <= 1e-6 {
+                        if b_q.abs() <= 1e-6 {
+                            None
+                        } else {
+                            let s = -c_q / b_q;
+                            if is_valid(s) { Some(s) } else { None }
+                        }
+                    } else {
+                        let disc = b_q * b_q - 4.0 * a_q * c_q;
+                        if disc < 0.0 {
+                            None
+                        } else {
+                            let sq = disc.sqrt();
+                            let inv_2a = 0.5 / a_q;
+                            let s1 = (-b_q - sq) * inv_2a;
+                            let s2 = (-b_q + sq) * inv_2a;
+                            let hi = s1.max(s2);
+                            let lo = s1.min(s2);
+                            if is_valid(hi) {
+                                Some(hi)
+                            } else if is_valid(lo) {
+                                Some(lo)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+
+                    let rgb = if let Some(s) = s_opt {
+                        let idx = (s.clamp(0.0, 1.0) * 255.0).round_ties_even() as usize;
+                        let [r, g, b, _] = lut[idx.min(255)].to_le_bytes();
+                        Some([r, g, b])
+                    } else {
+                        bg_rgb
+                    };
+                    let Some([r, g, b]) = rgb else {
+                        continue;
+                    };
+                    blend_single_pixel_into_active(
+                        tile_out,
+                        dst_i,
+                        r,
+                        g,
+                        b,
+                        eff_draw_alpha,
+                        cv,
+                        blend_mode,
+                        scratch.active_knockout_init.as_deref(),
+                        scratch.active_group_alpha.as_deref_mut(),
+                        scratch.active_is_non_isolated,
+                        scratch.active_is_knockout,
+                    );
+                }
+            }
+        }
+        ShadingKind::Mesh { .. } => {}
+    }
+}
+
+/// Renders a Type 1 (Tiling) or Type 2 (Shading) pattern across the active coverage mask `tile_cov`.
+#[allow(clippy::too_many_arguments)]
+fn render_patterned_coverage(
+    dl: &DisplayList,
+    pat_id: u32,
+    tile_cov: &[u8; TILE_PIXELS],
+    base_color: u32,
+    blend_mode: BlendMode,
+    view: TileView,
+    registry: &FontRegistry,
+    atlas: &mut GlyphAtlas,
+    images: &[DecodedImage<'_>],
+    scratch: &mut RasterScratch,
+    tile_out: &mut [u32; TILE_PIXELS],
+    pattern_depth: u8,
+    smask_depth: u8,
+) {
+    if pat_id == 0 || pattern_depth >= MAX_PATTERN_DEPTH {
+        return;
+    }
+    let Some(pat) = dl.patterns.get((pat_id - 1) as usize) else {
+        return;
+    };
+    let [base_r, base_g, base_b, base_a] = base_color.to_le_bytes();
+    if base_a == 0 && !scratch.active_is_knockout {
+        return;
+    }
+
+    match pat {
+        CompiledPattern::Shading {
+            matrix,
+            draw,
+            lut,
+            func_entry,
+        } => {
+            eval_shading_draw_to_premul(
+                draw,
+                lut,
+                func_entry.as_ref(),
+                &dl.meshes,
+                *matrix,
+                view,
+                tile_cov,
+                base_a,
+                blend_mode,
+                scratch,
+                tile_out,
+            );
+        }
+        CompiledPattern::Tiling {
+            bbox,
+            x_step,
+            y_step,
+            matrix,
+            paint_type,
+            tiling_type: _,
+            cell_dl,
+        } => {
+            let x_step_abs = x_step.abs();
+            let y_step_abs = y_step.abs();
+            if !x_step_abs.is_finite()
+                || !y_step_abs.is_finite()
+                || x_step_abs <= 1e-6
+                || y_step_abs <= 1e-6
+                || !matrix.a.is_finite()
+                || !matrix.b.is_finite()
+                || !matrix.c.is_finite()
+                || !matrix.d.is_finite()
+                || !matrix.e.is_finite()
+                || !matrix.f.is_finite()
+            {
+                return;
+            }
+            let bb_x0 = bbox[0].min(bbox[2]);
+            let bb_y0 = bbox[1].min(bbox[3]);
+            let bb_x1 = bbox[0].max(bbox[2]);
+            let bb_y1 = bbox[1].max(bbox[3]);
+            if bb_x1 <= bb_x0 || bb_y1 <= bb_y0 {
+                return;
+            }
+
+            // Combined pattern-space -> tile-pixel-space matrix.
+            let tile_f = TILE_SIZE as f32;
+            let page_to_tile = Matrix2D::new(
+                view.zoom,
+                0.0,
+                0.0,
+                -view.zoom,
+                -view.media_x0 * view.zoom - (view.tile_x as f32) * tile_f,
+                (view.page_height + view.media_y0) * view.zoom - (view.tile_y as f32) * tile_f,
+            );
+            let m = matrix.concat(page_to_tile);
+            let dx_px = (m.a * x_step_abs).hypot(m.b * x_step_abs);
+            let dy_px = (m.c * y_step_abs).hypot(m.d * y_step_abs);
+            if !dx_px.is_finite() || !dy_px.is_finite() {
+                return;
+            }
+
+            // Find visible bbox of tile_cov.
+            let mut vx0 = TILE_SIZE;
+            let mut vy0 = TILE_SIZE;
+            let mut vx1 = 0usize;
+            let mut vy1 = 0usize;
+            for py in 0..TILE_SIZE {
+                let row = &tile_cov[py * TILE_SIZE..(py + 1) * TILE_SIZE];
+                if let Some(lx) = row.iter().position(|&v| v != 0) {
+                    let rx = row.iter().rposition(|&v| v != 0).unwrap_or(lx) + 1;
+                    vx0 = vx0.min(lx);
+                    vx1 = vx1.max(rx);
+                    vy0 = vy0.min(py);
+                    vy1 = vy1.max(py + 1);
+                }
+            }
+            if vx0 >= vx1 || vy0 >= vy1 {
+                return;
+            }
+
+            // Save outer clip/smask/group state before rendering pattern cells.
+            let saved_clip_id = scratch.cached_clip_id;
+            let saved_clip_active = scratch.cached_clip_active;
+            let saved_clip_mask = if saved_clip_active {
+                let mut b = scratch.take_u8_buf();
+                b.copy_from_slice(&scratch.clip_mask[..]);
+                Some(b)
+            } else {
+                None
+            };
+            let saved_smask_id = scratch.cached_smask_id;
+            let saved_smask_active = scratch.cached_smask_active;
+            let saved_smask_buf = if saved_smask_active {
+                let mut b = scratch.take_u8_buf();
+                b.copy_from_slice(&scratch.smask_buf[..]);
+                Some(b)
+            } else {
+                None
+            };
+            let saved_knockout_init = scratch.active_knockout_init.take();
+            let saved_group_alpha = scratch.active_group_alpha.take();
+            let saved_is_non_isolated = scratch.active_is_non_isolated;
+            let saved_is_knockout = scratch.active_is_knockout;
+            scratch.active_is_non_isolated = false;
+            scratch.active_is_knockout = false;
+
+            // Helper closure for subpixel/averaged period fallback.
+            let mut render_subpixel_avg = |scratch: &mut RasterScratch| -> [u8; 4] {
+                let sample_n = 32usize;
+                let max_step = x_step_abs.max(y_step_abs);
+                let cell_zoom = (sample_n as f32) / max_step;
+                let cw = ((x_step_abs * cell_zoom).round() as usize).clamp(1, TILE_SIZE);
+                let ch = ((y_step_abs * cell_zoom).round() as usize).clamp(1, TILE_SIZE);
+                let mut cell_buf = scratch.take_u32_buf();
+                cell_buf.fill(0);
+                // Render cell covering any bbox overlap modulo (x_step, y_step).
+                let wrap_x0 = (bb_x0 / x_step_abs).floor() as i32;
+                let wrap_x1 = (bb_x1 / x_step_abs).ceil() as i32 - 1;
+                let wrap_y0 = (bb_y0 / y_step_abs).floor() as i32;
+                let wrap_y1 = (bb_y1 / y_step_abs).ceil() as i32 - 1;
+                let mut stamped = 0usize;
+                for wy in wrap_y0..=wrap_y1 {
+                    for wx in wrap_x0..=wrap_x1 {
+                        if stamped >= 64 {
+                            break;
+                        }
+                        let mut tmp = scratch.take_u32_buf();
+                        tmp.fill(0);
+                        let sub_view = TileView {
+                            page_height: ch as f32 / cell_zoom,
+                            media_x0: (wx as f32) * x_step_abs,
+                            media_y0: (wy as f32) * y_step_abs,
+                            zoom: cell_zoom,
+                            tile_x: 0,
+                            tile_y: 0,
+                        };
+                        render_dl_into_premul_tile(
+                            cell_dl,
+                            sub_view,
+                            registry,
+                            atlas,
+                            images,
+                            scratch,
+                            &mut tmp,
+                            pattern_depth + 1,
+                            smask_depth,
+                        );
+                        simd_asm::composite_premul_src_over(&mut cell_buf[..], &tmp[..], 255, None);
+                        scratch.put_u32_buf(tmp);
+                        stamped += 1;
+                    }
+                }
+                let mut sum_r = 0.0f32;
+                let mut sum_g = 0.0f32;
+                let mut sum_b = 0.0f32;
+                let mut sum_a = 0.0f32;
+                for py in 0..ch {
+                    let row = &cell_buf[py * TILE_SIZE..py * TILE_SIZE + cw];
+                    for &px in row {
+                        let [pr, pg, pb, a] = px.to_le_bytes();
+                        sum_r += f32::from(pr);
+                        sum_g += f32::from(pg);
+                        sum_b += f32::from(pb);
+                        sum_a += f32::from(a);
+                    }
+                }
+                scratch.put_u32_buf(cell_buf);
+                let count = (cw * ch) as f32;
+                let avg_a = (sum_a / count).clamp(0.0, 255.0);
+                if avg_a <= 1e-4 {
+                    [0, 0, 0, 0]
+                } else if *paint_type == 2 {
+                    [base_r, base_g, base_b, (avg_a + 0.5) as u8]
+                } else {
+                    let r = (sum_r / sum_a * 255.0).clamp(0.0, 255.0);
+                    let g = (sum_g / sum_a * 255.0).clamp(0.0, 255.0);
+                    let b = (sum_b / sum_a * 255.0).clamp(0.0, 255.0);
+                    [
+                        (r + 0.5) as u8,
+                        (g + 0.5) as u8,
+                        (b + 0.5) as u8,
+                        (avg_a + 0.5) as u8,
+                    ]
+                }
+            };
+
+            let both_subpixel = dx_px < 2.0 && dy_px < 2.0;
+            let x_only_subpixel = dx_px < 2.0 && dy_px >= 2.0;
+            let y_only_subpixel = dy_px < 2.0 && dx_px >= 2.0;
+            let mut pat_tile_opt: Option<Box<[u32; TILE_PIXELS]>> = None;
+            let mut subpixel_color: Option<[u8; 4]> = None;
+
+            if both_subpixel {
+                subpixel_color = Some(render_subpixel_avg(scratch));
+            } else if x_only_subpixel {
+                // Only X is subpixel (e.g. `mosaico_estrecho`: BBox [0 0 1 2], Matrix [.001 0 0 1 0 0]).
+                // Render one cell at 16 px wide x `ch` px tall, average across X into a 1 x ch
+                // premultiplied vertical strip, and tile-stamp along Y.
+                let ch = (dy_px.ceil() as usize).clamp(1, TILE_SIZE);
+                let sw = 16usize;
+                let cell_zoom = (sw as f32 / x_step_abs)
+                    .max(ch as f32 / y_step_abs)
+                    .max(1e-4);
+                let full_w = ((x_step_abs * cell_zoom).round() as usize).max(1);
+                let full_h = ((y_step_abs * cell_zoom).round() as usize).max(1);
+                let ny_tiles = full_h.div_ceil(TILE_SIZE);
+                let nx_tiles = full_w.div_ceil(TILE_SIZE);
+                if nx_tiles.saturating_mul(ny_tiles) > 32 {
+                    subpixel_color = Some(render_subpixel_avg(scratch));
+                } else {
+                    let mut sum_r = [0.0f32; TILE_SIZE];
+                    let mut sum_g = [0.0f32; TILE_SIZE];
+                    let mut sum_b = [0.0f32; TILE_SIZE];
+                    let mut sum_a = [0.0f32; TILE_SIZE];
+                    let mut cnt = [0.0f32; TILE_SIZE];
+                    let mut tmp = scratch.take_u32_buf();
+                    let wrap_x0 = (bb_x0 / x_step_abs).floor() as i32;
+                    let wrap_x1 = (bb_x1 / x_step_abs).ceil() as i32 - 1;
+                    let wrap_y0 = (bb_y0 / y_step_abs).floor() as i32;
+                    let wrap_y1 = (bb_y1 / y_step_abs).ceil() as i32 - 1;
+                    for ty_i in 0..ny_tiles {
+                        let y_base = ty_i * TILE_SIZE;
+                        let y_end = (y_base + TILE_SIZE).min(full_h);
+                        for tx_i in 0..nx_tiles {
+                            let x_base = tx_i * TILE_SIZE;
+                            let x_end = (x_base + TILE_SIZE).min(full_w);
+                            let mut cell_buf = scratch.take_u32_buf();
+                            cell_buf.fill(0);
+                            let mut stamped = 0usize;
+                            for wy in wrap_y0..=wrap_y1 {
+                                for wx in wrap_x0..=wrap_x1 {
+                                    if stamped >= 64 {
+                                        break;
+                                    }
+                                    tmp.fill(0);
+                                    let sub_view = TileView {
+                                        page_height: full_h as f32 / cell_zoom,
+                                        media_x0: (wx as f32) * x_step_abs,
+                                        media_y0: (wy as f32) * y_step_abs,
+                                        zoom: cell_zoom,
+                                        tile_x: tx_i as i32,
+                                        tile_y: ty_i as i32,
+                                    };
+                                    render_dl_into_premul_tile(
+                                        cell_dl,
+                                        sub_view,
+                                        registry,
+                                        atlas,
+                                        images,
+                                        scratch,
+                                        &mut tmp,
+                                        pattern_depth + 1,
+                                        smask_depth,
+                                    );
+                                    simd_asm::composite_premul_src_over(
+                                        &mut cell_buf[..],
+                                        &tmp[..],
+                                        255,
+                                        None,
+                                    );
+                                    stamped += 1;
+                                }
+                            }
+                            let span_x = x_end - x_base;
+                            for gy in y_base..y_end {
+                                let ly = gy - y_base;
+                                let oy = ((gy * ch) / full_h).min(ch - 1);
+                                let row = &cell_buf[ly * TILE_SIZE..ly * TILE_SIZE + span_x];
+                                for &px in row {
+                                    let [pr, pg, pb, a] = px.to_le_bytes();
+                                    sum_r[oy] += f32::from(pr);
+                                    sum_g[oy] += f32::from(pg);
+                                    sum_b[oy] += f32::from(pb);
+                                    sum_a[oy] += f32::from(a);
+                                    cnt[oy] += 1.0;
+                                }
+                            }
+                            scratch.put_u32_buf(cell_buf);
+                        }
+                    }
+                    scratch.put_u32_buf(tmp);
+
+                    let mut strip = [0u32; TILE_SIZE];
+                    for oy in 0..ch {
+                        let c = cnt[oy].max(1.0);
+                        let a_avg = (sum_a[oy] / c).clamp(0.0, 255.0);
+                        if a_avg <= 1e-4 {
+                            strip[oy] = 0;
+                        } else if *paint_type == 2 {
+                            let a_u16 = (a_avg + 0.5) as u16;
+                            strip[oy] = rgba8(
+                                div255_u16(u16::from(base_r) * a_u16) as u8,
+                                div255_u16(u16::from(base_g) * a_u16) as u8,
+                                div255_u16(u16::from(base_b) * a_u16) as u8,
+                                a_u16 as u8,
+                            );
+                        } else {
+                            let r_avg = (sum_r[oy] / c).clamp(0.0, 255.0);
+                            let g_avg = (sum_g[oy] / c).clamp(0.0, 255.0);
+                            let b_avg = (sum_b[oy] / c).clamp(0.0, 255.0);
+                            strip[oy] = rgba8(
+                                (r_avg + 0.5) as u8,
+                                (g_avg + 0.5) as u8,
+                                (b_avg + 0.5) as u8,
+                                (a_avg + 0.5) as u8,
+                            );
+                        }
+                    }
+
+                    let mut pat_tile = scratch.take_u32_buf();
+                    let axis_aligned = m.b.abs() <= 1e-4 && m.c.abs() <= 1e-4 && m.d < 0.0;
+                    if axis_aligned {
+                        for py in vy0..vy1 {
+                            let pat_y = ((py as f32 + 0.5) - m.f) / m.d;
+                            let frac = (pat_y.rem_euclid(y_step_abs)) / y_step_abs;
+                            let sy = (((1.0 - frac) * ch as f32) as usize).min(ch - 1);
+                            let col = strip[sy];
+                            let row_base = py * TILE_SIZE;
+                            pat_tile[row_base + vx0..row_base + vx1].fill(col);
+                        }
+                    } else if let Some(m_inv) = m.invert() {
+                        pat_tile.fill(0);
+                        for py in vy0..vy1 {
+                            let row_base = py * TILE_SIZE;
+                            for px in vx0..vx1 {
+                                let dst_i = row_base + px;
+                                if tile_cov[dst_i] == 0 {
+                                    continue;
+                                }
+                                let (_, pat_y) =
+                                    m_inv.transform_point(px as f32 + 0.5, py as f32 + 0.5);
+                                let frac = (pat_y.rem_euclid(y_step_abs)) / y_step_abs;
+                                let sy = (((1.0 - frac) * ch as f32) as usize).min(ch - 1);
+                                pat_tile[dst_i] = strip[sy];
+                            }
+                        }
+                    }
+                    pat_tile_opt = Some(pat_tile);
+                }
+            } else if y_only_subpixel {
+                // Only Y is subpixel (e.g. `mosaico_bajo`: BBox [0 0 50 .2], XStep 50 /YStep 0.2).
+                // Render one cell at `cw` px wide x 16 px tall, average across Y into a cw x 1
+                // premultiplied horizontal strip, and tile-stamp along X.
+                let cw = (dx_px.ceil() as usize).clamp(1, TILE_SIZE);
+                let sh = 16usize;
+                let cell_zoom = (cw as f32 / x_step_abs)
+                    .max(sh as f32 / y_step_abs)
+                    .max(1e-4);
+                let full_w = ((x_step_abs * cell_zoom).round() as usize).max(1);
+                let full_h = ((y_step_abs * cell_zoom).round() as usize).max(1);
+                let nx_tiles = full_w.div_ceil(TILE_SIZE);
+                let ny_tiles = full_h.div_ceil(TILE_SIZE);
+                if nx_tiles.saturating_mul(ny_tiles) > 32 {
+                    subpixel_color = Some(render_subpixel_avg(scratch));
+                } else {
+                    let mut sum_r = [0.0f32; TILE_SIZE];
+                    let mut sum_g = [0.0f32; TILE_SIZE];
+                    let mut sum_b = [0.0f32; TILE_SIZE];
+                    let mut sum_a = [0.0f32; TILE_SIZE];
+                    let mut cnt = [0.0f32; TILE_SIZE];
+                    let mut tmp = scratch.take_u32_buf();
+                    let wrap_x0 = (bb_x0 / x_step_abs).floor() as i32;
+                    let wrap_x1 = (bb_x1 / x_step_abs).ceil() as i32 - 1;
+                    let wrap_y0 = (bb_y0 / y_step_abs).floor() as i32;
+                    let wrap_y1 = (bb_y1 / y_step_abs).ceil() as i32 - 1;
+                    for ty_i in 0..ny_tiles {
+                        let y_base = ty_i * TILE_SIZE;
+                        let y_end = (y_base + TILE_SIZE).min(full_h);
+                        for tx_i in 0..nx_tiles {
+                            let x_base = tx_i * TILE_SIZE;
+                            let x_end = (x_base + TILE_SIZE).min(full_w);
+                            let mut cell_buf = scratch.take_u32_buf();
+                            cell_buf.fill(0);
+                            let mut stamped = 0usize;
+                            for wy in wrap_y0..=wrap_y1 {
+                                for wx in wrap_x0..=wrap_x1 {
+                                    if stamped >= 64 {
+                                        break;
+                                    }
+                                    tmp.fill(0);
+                                    let sub_view = TileView {
+                                        page_height: full_h as f32 / cell_zoom,
+                                        media_x0: (wx as f32) * x_step_abs,
+                                        media_y0: (wy as f32) * y_step_abs,
+                                        zoom: cell_zoom,
+                                        tile_x: tx_i as i32,
+                                        tile_y: ty_i as i32,
+                                    };
+                                    render_dl_into_premul_tile(
+                                        cell_dl,
+                                        sub_view,
+                                        registry,
+                                        atlas,
+                                        images,
+                                        scratch,
+                                        &mut tmp,
+                                        pattern_depth + 1,
+                                        smask_depth,
+                                    );
+                                    simd_asm::composite_premul_src_over(
+                                        &mut cell_buf[..],
+                                        &tmp[..],
+                                        255,
+                                        None,
+                                    );
+                                    stamped += 1;
+                                }
+                            }
+                            let span_x = x_end - x_base;
+                            for gy in y_base..y_end {
+                                let ly = gy - y_base;
+                                let row = &cell_buf[ly * TILE_SIZE..ly * TILE_SIZE + span_x];
+                                for (lx, &px) in row.iter().enumerate() {
+                                    let gx = x_base + lx;
+                                    let ox = ((gx * cw) / full_w).min(cw - 1);
+                                    let [pr, pg, pb, a] = px.to_le_bytes();
+                                    sum_r[ox] += f32::from(pr);
+                                    sum_g[ox] += f32::from(pg);
+                                    sum_b[ox] += f32::from(pb);
+                                    sum_a[ox] += f32::from(a);
+                                    cnt[ox] += 1.0;
+                                }
+                            }
+                            scratch.put_u32_buf(cell_buf);
+                        }
+                    }
+                    scratch.put_u32_buf(tmp);
+
+                    let mut strip = [0u32; TILE_SIZE];
+                    for ox in 0..cw {
+                        let c = cnt[ox].max(1.0);
+                        let a_avg = (sum_a[ox] / c).clamp(0.0, 255.0);
+                        if a_avg <= 1e-4 {
+                            strip[ox] = 0;
+                        } else if *paint_type == 2 {
+                            let a_u16 = (a_avg + 0.5) as u16;
+                            strip[ox] = rgba8(
+                                div255_u16(u16::from(base_r) * a_u16) as u8,
+                                div255_u16(u16::from(base_g) * a_u16) as u8,
+                                div255_u16(u16::from(base_b) * a_u16) as u8,
+                                a_u16 as u8,
+                            );
+                        } else {
+                            let r_avg = (sum_r[ox] / c).clamp(0.0, 255.0);
+                            let g_avg = (sum_g[ox] / c).clamp(0.0, 255.0);
+                            let b_avg = (sum_b[ox] / c).clamp(0.0, 255.0);
+                            strip[ox] = rgba8(
+                                (r_avg + 0.5) as u8,
+                                (g_avg + 0.5) as u8,
+                                (b_avg + 0.5) as u8,
+                                (a_avg + 0.5) as u8,
+                            );
+                        }
+                    }
+
+                    let mut pat_tile = scratch.take_u32_buf();
+                    let axis_aligned = m.b.abs() <= 1e-4 && m.c.abs() <= 1e-4 && m.a > 0.0;
+                    if axis_aligned {
+                        let mut strip_row = [0u32; TILE_SIZE];
+                        for (px, dst_px) in strip_row.iter_mut().enumerate().take(vx1).skip(vx0) {
+                            let pat_x = ((px as f32 + 0.5) - m.e) / m.a;
+                            let frac = (pat_x.rem_euclid(x_step_abs)) / x_step_abs;
+                            let sx = ((frac * cw as f32) as usize).min(cw - 1);
+                            *dst_px = strip[sx];
+                        }
+                        for py in vy0..vy1 {
+                            let row_base = py * TILE_SIZE;
+                            pat_tile[row_base + vx0..row_base + vx1]
+                                .copy_from_slice(&strip_row[vx0..vx1]);
+                        }
+                    } else if let Some(m_inv) = m.invert() {
+                        pat_tile.fill(0);
+                        for py in vy0..vy1 {
+                            let row_base = py * TILE_SIZE;
+                            for px in vx0..vx1 {
+                                let dst_i = row_base + px;
+                                if tile_cov[dst_i] == 0 {
+                                    continue;
+                                }
+                                let (pat_x, _) =
+                                    m_inv.transform_point(px as f32 + 0.5, py as f32 + 0.5);
+                                let frac = (pat_x.rem_euclid(x_step_abs)) / x_step_abs;
+                                let sx = ((frac * cw as f32) as usize).min(cw - 1);
+                                pat_tile[dst_i] = strip[sx];
+                            }
+                        }
+                    }
+                    pat_tile_opt = Some(pat_tile);
+                }
+            } else if let Some(m_inv) = m.invert() {
+                let (c0x, c0y) = m_inv.transform_point(vx0 as f32, vy0 as f32);
+                let (c1x, c1y) = m_inv.transform_point(vx1 as f32, vy0 as f32);
+                let (c2x, c2y) = m_inv.transform_point(vx1 as f32, vy1 as f32);
+                let (c3x, c3y) = m_inv.transform_point(vx0 as f32, vy1 as f32);
+                let px0 = c0x.min(c1x).min(c2x).min(c3x);
+                let px1 = c0x.max(c1x).max(c2x).max(c3x);
+                let py0 = c0y.min(c1y).min(c2y).min(c3y);
+                let py1 = c0y.max(c1y).max(c2y).max(c3y);
+
+                let eps_x = 1e-4 * x_step_abs;
+                let eps_y = 1e-4 * y_step_abs;
+                let ix0 = ((px0 + eps_x - bb_x1) / x_step_abs).floor() as i64 + 1;
+                let ix1 = ((px1 - eps_x - bb_x0) / x_step_abs).ceil() as i64 - 1;
+                let iy0 = ((py0 + eps_y - bb_y1) / y_step_abs).floor() as i64 + 1;
+                let iy1 = ((py1 - eps_y - bb_y0) / y_step_abs).ceil() as i64 - 1;
+                let nx = (ix1 - ix0 + 1).max(0) as usize;
+                let ny = (iy1 - iy0 + 1).max(0) as usize;
+                let total_cells = nx.saturating_mul(ny);
+
+                if total_cells == 0 {
+                    // Empty pattern region.
+                } else if total_cells > MAX_PATTERN_CELLS {
+                    subpixel_color = Some(render_subpixel_avg(scratch));
+                } else {
+                    let mut pat_tile = scratch.take_u32_buf();
+                    pat_tile.fill(0);
+
+                    let axis_aligned =
+                        m.b.abs() <= 1e-4 && m.c.abs() <= 1e-4 && m.a > 0.0 && m.d < 0.0;
+                    let uniform_scale = axis_aligned && (m.a - (-m.d)).abs() <= 1e-3 * m.a.max(1.0);
+                    let cell_w_px = (bb_x1 - bb_x0) * m.a.abs();
+                    let cell_h_px = (bb_y1 - bb_y0) * m.d.abs();
+
+                    if axis_aligned && uniform_scale && cell_w_px <= tile_f && cell_h_px <= tile_f {
+                        // Render one cell once at [0, cell_w_px] x [0, cell_h_px] and stamp it.
+                        let cw = (cell_w_px.ceil() as usize).clamp(1, TILE_SIZE);
+                        let ch = (cell_h_px.ceil() as usize).clamp(1, TILE_SIZE);
+                        let cell_zoom = m.a;
+                        let mut cell_buf = scratch.take_u32_buf();
+                        cell_buf.fill(0);
+                        let cell_view = TileView {
+                            page_height: bb_y1 - bb_y0,
+                            media_x0: bb_x0,
+                            media_y0: bb_y0,
+                            zoom: cell_zoom,
+                            tile_x: 0,
+                            tile_y: 0,
+                        };
+                        render_dl_into_premul_tile(
+                            cell_dl,
+                            cell_view,
+                            registry,
+                            atlas,
+                            images,
+                            scratch,
+                            &mut cell_buf,
+                            pattern_depth + 1,
+                            smask_depth,
+                        );
+                        // Precompute origin offset for bbox top-left (bb_x0, bb_y1).
+                        for iy in iy0..=iy1 {
+                            let oy = (iy as f32) * y_step_abs;
+                            let sy_top = (m.d * (bb_y1 + oy) + m.f).round() as i32;
+                            if sy_top >= TILE_SIZE as i32 || sy_top + ch as i32 <= 0 {
+                                continue;
+                            }
+                            let dy0 = sy_top.max(0) as usize;
+                            let dy1 = (sy_top + ch as i32).min(TILE_SIZE as i32) as usize;
+                            for ix in ix0..=ix1 {
+                                let ox = (ix as f32) * x_step_abs;
+                                let sx_left = (m.a * (bb_x0 + ox) + m.e).round() as i32;
+                                if sx_left >= TILE_SIZE as i32 || sx_left + cw as i32 <= 0 {
+                                    continue;
+                                }
+                                let dx0 = sx_left.max(0) as usize;
+                                let dx1 = (sx_left + cw as i32).min(TILE_SIZE as i32) as usize;
+                                let span = dx1 - dx0;
+                                if span == 0 {
+                                    continue;
+                                }
+                                for dy in dy0..dy1 {
+                                    let cy = (dy as i32 - sy_top) as usize;
+                                    let cx0 = (dx0 as i32 - sx_left) as usize;
+                                    let dst_row =
+                                        &mut pat_tile[dy * TILE_SIZE + dx0..dy * TILE_SIZE + dx1];
+                                    let src_row = &cell_buf
+                                        [cy * TILE_SIZE + cx0..cy * TILE_SIZE + cx0 + span];
+                                    simd_asm::composite_premul_src_over(
+                                        dst_row, src_row, 255, None,
+                                    );
+                                }
+                            }
+                        }
+                        scratch.put_u32_buf(cell_buf);
+                    } else if axis_aligned && uniform_scale && ix0 == ix1 && iy0 == iy1 {
+                        // Single large cell covers the tile: render directly into pat_tile (O(depth)
+                        // for deeply nested patterns like `mosaicos_encadenados.pdf`).
+                        let ox = (ix0 as f32) * x_step_abs;
+                        let oy = (iy0 as f32) * y_step_abs;
+                        let sub_view = TileView {
+                            page_height: (view.page_height + view.media_y0)
+                                - (matrix.f + oy * matrix.d),
+                            media_x0: -(matrix.e + ox * matrix.a) / matrix.a + view.media_x0,
+                            media_y0: 0.0,
+                            zoom: m.a,
+                            tile_x: view.tile_x,
+                            tile_y: view.tile_y,
+                        };
+                        render_dl_into_premul_tile(
+                            cell_dl,
+                            sub_view,
+                            registry,
+                            atlas,
+                            images,
+                            scratch,
+                            &mut pat_tile,
+                            pattern_depth + 1,
+                            smask_depth,
+                        );
+                    } else if axis_aligned && uniform_scale {
+                        // Large cell (> 256px): render tile intersection directly for each overlapping cell.
+                        let cell_zoom = m.a;
+                        for iy in iy0..=iy1 {
+                            let oy = (iy as f32) * y_step_abs;
+                            for ix in ix0..=ix1 {
+                                let ox = (ix as f32) * x_step_abs;
+                                let mut tmp = scratch.take_u32_buf();
+                                tmp.fill(0);
+                                let sub_view = TileView {
+                                    page_height: (view.page_height + view.media_y0)
+                                        - (matrix.f + oy * matrix.d),
+                                    media_x0: -(matrix.e + ox * matrix.a) / matrix.a
+                                        + view.media_x0,
+                                    media_y0: 0.0,
+                                    zoom: cell_zoom,
+                                    tile_x: view.tile_x,
+                                    tile_y: view.tile_y,
+                                };
+                                render_dl_into_premul_tile(
+                                    cell_dl,
+                                    sub_view,
+                                    registry,
+                                    atlas,
+                                    images,
+                                    scratch,
+                                    &mut tmp,
+                                    pattern_depth + 1,
+                                    smask_depth,
+                                );
+                                simd_asm::composite_premul_src_over(
+                                    &mut pat_tile[..],
+                                    &tmp[..],
+                                    255,
+                                    None,
+                                );
+                                scratch.put_u32_buf(tmp);
+                            }
+                        }
+                    } else {
+                        // Non-uniform / rotated / skewed tiling pattern: render one cell in
+                        // pattern space at reasonable resolution and inverse-sample per pixel.
+                        let cell_scale = m.scale_factor().max(1e-4);
+                        let cw = ((bb_x1 - bb_x0) * cell_scale).ceil().clamp(1.0, 256.0) as usize;
+                        let ch = ((bb_y1 - bb_y0) * cell_scale).ceil().clamp(1.0, 256.0) as usize;
+                        let cell_zoom = (cw as f32 / (bb_x1 - bb_x0))
+                            .min(ch as f32 / (bb_y1 - bb_y0))
+                            .max(1e-4);
+                        let mut cell_buf = scratch.take_u32_buf();
+                        cell_buf.fill(0);
+                        let cell_view = TileView {
+                            page_height: bb_y1 - bb_y0,
+                            media_x0: bb_x0,
+                            media_y0: bb_y0,
+                            zoom: cell_zoom,
+                            tile_x: 0,
+                            tile_y: 0,
+                        };
+                        render_dl_into_premul_tile(
+                            cell_dl,
+                            cell_view,
+                            registry,
+                            atlas,
+                            images,
+                            scratch,
+                            &mut cell_buf,
+                            pattern_depth + 1,
+                            smask_depth,
+                        );
+                        let bw = bb_x1 - bb_x0;
+                        let bh = bb_y1 - bb_y0;
+                        let cw_eff = (bw * cell_zoom).round().clamp(1.0, 256.0) as usize;
+                        let ch_eff = (bh * cell_zoom).round().clamp(1.0, 256.0) as usize;
+                        for py in vy0..vy1 {
+                            let row_base = py * TILE_SIZE;
+                            for px in vx0..vx1 {
+                                let dst_i = row_base + px;
+                                if tile_cov[dst_i] == 0 {
+                                    continue;
+                                }
+                                let (pat_x, pat_y) =
+                                    m_inv.transform_point(px as f32 + 0.5, py as f32 + 0.5);
+                                let lx = (pat_x - bb_x0).rem_euclid(x_step_abs);
+                                let ly = (pat_y - bb_y0).rem_euclid(y_step_abs);
+                                if lx < bw && ly < bh {
+                                    let cx = ((lx * cell_zoom) as usize).min(cw_eff - 1);
+                                    let cy = (((bh - ly) * cell_zoom) as usize).min(ch_eff - 1);
+                                    pat_tile[dst_i] = cell_buf[cy * TILE_SIZE + cx];
+                                }
+                            }
+                        }
+                        scratch.put_u32_buf(cell_buf);
+                    }
+
+                    // Tint uncolored (PaintType == 2) tiling pattern with base_color RGB.
+                    if *paint_type == 2 {
+                        for px in pat_tile.iter_mut() {
+                            let a = (*px >> 24) as u16;
+                            if a == 0 {
+                                continue;
+                            }
+                            *px = rgba8(
+                                div255_u16(u16::from(base_r) * a) as u8,
+                                div255_u16(u16::from(base_g) * a) as u8,
+                                div255_u16(u16::from(base_b) * a) as u8,
+                                a as u8,
+                            );
+                        }
+                    }
+                    pat_tile_opt = Some(pat_tile);
+                }
+            }
+
+            // Restore outer clip/smask/group state before compositing onto tile_out.
+            if let Some(b) = saved_clip_mask {
+                scratch.clip_mask.copy_from_slice(&b[..]);
+                scratch.put_u8_buf(b);
+            }
+            if let Some(b) = saved_smask_buf {
+                scratch.smask_buf.copy_from_slice(&b[..]);
+                scratch.put_u8_buf(b);
+            }
+            scratch.cached_clip_id = saved_clip_id;
+            scratch.cached_clip_active = saved_clip_active;
+            scratch.cached_smask_id = saved_smask_id;
+            scratch.cached_smask_active = saved_smask_active;
+            scratch.active_knockout_init = saved_knockout_init;
+            scratch.active_group_alpha = saved_group_alpha;
+            scratch.active_is_non_isolated = saved_is_non_isolated;
+            scratch.active_is_knockout = saved_is_knockout;
+
+            if let Some([sr, sg, sb, sa]) = subpixel_color {
+                let eff_a = div255_u16(u16::from(sa) * u16::from(base_a)) as u8;
+                let col = rgba8(sr, sg, sb, eff_a);
+                for py in vy0..vy1 {
+                    let row_start = py * TILE_SIZE + vx0;
+                    let span = vx1 - vx0;
+                    blend_coverage_row_into_active(
+                        &mut tile_out[row_start..row_start + span],
+                        row_start,
+                        &tile_cov[row_start..row_start + span],
+                        col,
+                        blend_mode,
+                        scratch.active_knockout_init.as_deref(),
+                        scratch.active_group_alpha.as_deref_mut(),
+                        scratch.active_is_non_isolated,
+                        scratch.active_is_knockout,
+                    );
+                }
+            } else if let Some(pat_tile) = pat_tile_opt {
+                if !scratch.active_is_knockout
+                    && !scratch.active_is_non_isolated
+                    && blend_mode == BlendMode::Normal
+                {
+                    simd_asm::composite_premul_src_over(
+                        &mut tile_out[..],
+                        &pat_tile[..],
+                        base_a,
+                        Some(&tile_cov[..]),
+                    );
+                } else {
+                    for py in vy0..vy1 {
+                        let row_base = py * TILE_SIZE;
+                        for px in vx0..vx1 {
+                            let i = row_base + px;
+                            let cv = tile_cov[i];
+                            if cv == 0 {
+                                continue;
+                            }
+                            let [pr, pg, pb, pa] = pat_tile[i].to_le_bytes();
+                            let (sr, sg, sb) = if pa == 0 {
+                                (0u8, 0u8, 0u8)
+                            } else {
+                                (
+                                    ((u16::from(pr) * 255) / u16::from(pa)).min(255) as u8,
+                                    ((u16::from(pg) * 255) / u16::from(pa)).min(255) as u8,
+                                    ((u16::from(pb) * 255) / u16::from(pa)).min(255) as u8,
+                                )
+                            };
+                            let eff_sa = div255_u16(u16::from(pa) * u16::from(base_a)) as u8;
+                            blend_single_pixel_into_active(
+                                tile_out,
+                                i,
+                                sr,
+                                sg,
+                                sb,
+                                eff_sa,
+                                cv,
+                                blend_mode,
+                                scratch.active_knockout_init.as_deref(),
+                                scratch.active_group_alpha.as_deref_mut(),
+                                scratch.active_is_non_isolated,
+                                scratch.active_is_knockout,
+                            );
+                        }
+                    }
+                }
+                scratch.put_u32_buf(pat_tile);
             }
         }
     }
@@ -1950,35 +4927,230 @@ fn path_bbox_outside_tile(verbs: &[u8], coords: &[f32], view: TileView, pad: f32
     max_x <= -pad || min_x >= tile_f + pad || max_y <= -pad || min_y >= tile_f + pad
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_single_segment_stroke_fast(
+    seg: [f32; 4],
+    half_w: f32,
+    line_cap: u8,
+    color: u32,
+    blend_mode: BlendMode,
+    use_clip: bool,
+    use_smask: bool,
+    scratch: &mut RasterScratch,
+    tile_out: &mut [u32; TILE_PIXELS],
+) {
+    if (color >> 24) == 0 && !scratch.active_is_knockout {
+        return;
+    }
+    let (mut x0, mut y0, x1, y1) = (seg[0], seg[1], seg[2], seg[3]);
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len_sq = dx * dx + dy * dy;
+    if !len_sq.is_finite() || len_sq <= 1e-10 {
+        return;
+    }
+    let mut len = len_sq.sqrt();
+    let inv_len = 1.0 / len;
+    let ux = dx * inv_len;
+    let uy = dy * inv_len;
+    let nx = -uy;
+    let ny = ux;
+    if line_cap == 2 {
+        x0 -= ux * half_w;
+        y0 -= uy * half_w;
+        len += 2.0 * half_w;
+    }
+    let r_n = 0.5 * (nx.abs() + ny.abs());
+    let r_s = 0.5 * (ux.abs() + uy.abs());
+    let inv_2rn = 0.5 / r_n;
+    let inv_2rs = 0.5 / r_s;
+    let ext_n = half_w + r_n;
+    let ay = y0 - uy * r_s;
+    let by = y0 + uy * (len + r_s);
+    let y_span = (ny * ext_n).abs();
+    let py_lo = ((ay.min(by) - y_span).floor() as i32).clamp(0, TILE_SIZE as i32) as usize;
+    let py_hi = ((ay.max(by) + y_span).ceil() as i32).clamp(0, TILE_SIZE as i32) as usize;
+    if py_lo >= py_hi {
+        return;
+    }
+    for py in py_lo..py_hi {
+        let cy = py as f32 + 0.5;
+        let d_base = -x0 * nx + (cy - y0) * ny;
+        let s_base = -x0 * ux + (cy - y0) * uy;
+        let mut fx_lo = 0.0f32;
+        let mut fx_hi = TILE_SIZE as f32;
+        if nx.abs() > 1e-6 {
+            let a = (-ext_n - d_base) / nx;
+            let b = (ext_n - d_base) / nx;
+            fx_lo = fx_lo.max(a.min(b));
+            fx_hi = fx_hi.min(a.max(b));
+        } else if d_base.abs() >= ext_n {
+            continue;
+        }
+        if ux.abs() > 1e-6 {
+            let a = (-r_s - s_base) / ux;
+            let b = (len + r_s - s_base) / ux;
+            fx_lo = fx_lo.max(a.min(b));
+            fx_hi = fx_hi.min(a.max(b));
+        } else if s_base <= -r_s || s_base >= len + r_s {
+            continue;
+        }
+        let px_lo = (fx_lo.floor() as i32).clamp(0, TILE_SIZE as i32) as usize;
+        let px_hi = (fx_hi.ceil() as i32).clamp(0, TILE_SIZE as i32) as usize;
+        if px_lo >= px_hi {
+            continue;
+        }
+        let cx0 = px_lo as f32 + 0.5;
+        let mut d = d_base + nx * cx0;
+        let mut s = s_base + ux * cx0;
+        let mut nz_lo = TILE_SIZE;
+        let mut nz_hi = 0usize;
+        for (x, slot) in scratch
+            .cov_row
+            .iter_mut()
+            .enumerate()
+            .take(px_hi)
+            .skip(px_lo)
+        {
+            let cov_n = ((ext_n - d.abs()) * inv_2rn).clamp(0.0, 1.0);
+            let cov_s = ((s + r_s) * inv_2rs)
+                .min((len - s + r_s) * inv_2rs)
+                .clamp(0.0, 1.0);
+            let q = (cov_n * cov_s * 255.0 + 0.5) as u8;
+            *slot = q;
+            if q != 0 {
+                if x < nz_lo {
+                    nz_lo = x;
+                }
+                nz_hi = x + 1;
+            }
+            d += nx;
+            s += ux;
+        }
+        if nz_lo < nz_hi {
+            let row_start = py * TILE_SIZE;
+            if use_clip {
+                simd_asm::apply_clip_mask(
+                    &mut scratch.cov_row[nz_lo..nz_hi],
+                    &scratch.clip_mask[row_start + nz_lo..row_start + nz_hi],
+                );
+            }
+            if use_smask {
+                simd_asm::apply_clip_mask(
+                    &mut scratch.cov_row[nz_lo..nz_hi],
+                    &scratch.smask_buf[row_start + nz_lo..row_start + nz_hi],
+                );
+            }
+            blend_coverage_row_into_active(
+                &mut tile_out[row_start + nz_lo..row_start + nz_hi],
+                row_start + nz_lo,
+                &scratch.cov_row[nz_lo..nz_hi],
+                color,
+                blend_mode,
+                scratch.active_knockout_init.as_deref(),
+                scratch.active_group_alpha.as_deref_mut(),
+                scratch.active_is_non_isolated,
+                scratch.active_is_knockout,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_path_batch(
     dl: &DisplayList,
     start: usize,
     end: usize,
     view: TileView,
+    registry: &FontRegistry,
+    atlas: &mut GlyphAtlas,
+    images: &[DecodedImage<'_>],
     pixel_budget: &mut usize,
     scratch: &mut RasterScratch,
     tile_out: &mut [u32; TILE_PIXELS],
+    pattern_depth: u8,
+    smask_depth: u8,
 ) {
-    const MAX_TILE_PIXEL_WORK: usize = 48_000_000;
+    const MAX_TILE_PIXEL_WORK: usize = 512_000_000;
     let Some(styles) = dl.paths.styles.get(start..end) else {
         return;
     };
     let coords = dl.paths.coords.as_slice();
     let tile_f = TILE_SIZE as f32;
 
-    for (offset, style) in styles.iter().enumerate() {
+    let is_opaque_full_tile_rect = |offset: usize| -> Option<u32> {
+        let style = styles.get(offset)?;
+        let path_idx = start + offset;
+        if !matches!(style.paint_mode, PaintMode::Fill)
+            || style.clip_id != 0
+            || dl.paths.blend_mode(path_idx) != BlendMode::Normal
+            || dl.paths.fill_pattern(path_idx) != 0
+            || dl.paths.smask_id(path_idx) != 0
+            || (style.fill_color >> 24) != 255
+        {
+            return None;
+        }
+        let v_start = style.verb_start as usize;
+        let v_end = v_start.checked_add(style.verb_count as usize)?;
+        if dl.paths.verbs.get(v_start..v_end)?
+            != [VERB_MOVE, VERB_LINE, VERB_LINE, VERB_LINE, VERB_CLOSE]
+        {
+            return None;
+        }
+        let c_start = style.coord_start as usize;
+        let &[x0, y0, x1, y1, x2, y2, x3, y3] = coords.get(c_start..c_start + 8)? else {
+            return None;
+        };
+        let tx0 = view.map_x(x0);
+        let ty0 = view.map_y(y0);
+        let tx1 = view.map_x(x1);
+        let ty1 = view.map_y(y1);
+        let tx2 = view.map_x(x2);
+        let ty2 = view.map_y(y2);
+        let tx3 = view.map_x(x3);
+        let ty3 = view.map_y(y3);
+        let horiz = (ty0 - ty1).abs() <= 1e-4
+            && (tx1 - tx2).abs() <= 1e-4
+            && (ty2 - ty3).abs() <= 1e-4
+            && (tx3 - tx0).abs() <= 1e-4;
+        let vert = (tx0 - tx1).abs() <= 1e-4
+            && (ty1 - ty2).abs() <= 1e-4
+            && (tx2 - tx3).abs() <= 1e-4
+            && (ty3 - ty0).abs() <= 1e-4;
+        if !(horiz || vert) {
+            return None;
+        }
+        let rx0 = tx0.min(tx2);
+        let ry0 = ty0.min(ty2);
+        let rx1 = tx0.max(tx2);
+        let ry1 = ty0.max(ty2);
+        if rx0 <= 0.0 && ry0 <= 0.0 && rx1 >= tile_f && ry1 >= tile_f {
+            Some(style.fill_color)
+        } else {
+            None
+        }
+    };
+
+    let mut offset = 0usize;
+    while offset < styles.len() {
         if *pixel_budget >= MAX_TILE_PIXEL_WORK {
             return;
         }
+        let style = &styles[offset];
         let path_idx = start + offset;
         let blend_mode = dl.paths.blend_mode(path_idx);
         let dash = dl.paths.dash(path_idx);
         let dash_slice = dl.paths.dash_slice(path_idx);
+        let fill_pat = dl.paths.fill_pattern(path_idx);
+        let stroke_pat = dl.paths.stroke_pattern(path_idx);
+        let smask_id = dl.paths.smask_id(path_idx);
         let v_start = style.verb_start as usize;
         let Some(v_end) = v_start.checked_add(style.verb_count as usize) else {
+            offset += 1;
             continue;
         };
         let Some(verbs) = dl.paths.verbs.get(v_start..v_end) else {
+            offset += 1;
             continue;
         };
 
@@ -2009,19 +5181,23 @@ fn render_path_batch(
                 let max_y = by0.max(by1);
                 if max_x <= -pad || min_x >= tile_f + pad || max_y <= -pad || min_y >= tile_f + pad
                 {
+                    offset += 1;
                     continue;
                 }
             }
         } else if let Some(p_coords) = coords.get(c_start..)
             && path_bbox_outside_tile(verbs, p_coords, view, pad)
         {
+            offset += 1;
             continue;
         }
 
-        // Fast path for unclipped Normal axis-aligned filled rectangles.
+        // Fast path for unclipped, unmasked, unpatterned Normal axis-aligned filled rectangles.
         if needs_fill
             && !needs_stroke
             && style.clip_id == 0
+            && smask_id == 0
+            && fill_pat == 0
             && blend_mode == BlendMode::Normal
             && verbs == [VERB_MOVE, VERB_LINE, VERB_LINE, VERB_LINE, VERB_CLOSE]
             && let Some(&[x0, y0, x1, y1, x2, y2, x3, y3]) = coords.get(c_start..c_start + 8)
@@ -2056,10 +5232,198 @@ fn render_path_batch(
                     let ry0 = ty0.min(ty2);
                     let rx1 = tx0.max(tx2);
                     let ry1 = ty0.max(ty2);
-                    let cw = (rx1.min(tile_f) - rx0.max(0.0)).max(0.0) as usize;
-                    let ch = (ry1.min(tile_f) - ry0.max(0.0)).max(0.0) as usize;
-                    *pixel_budget = pixel_budget.saturating_add(cw * ch);
-                    fill_axis_aligned_rect(rx0, ry0, rx1, ry1, style.fill_color, tile_out);
+
+                    // Skip redundant runs of >64 consecutive opaque full-tile rects.
+                    if (style.fill_color >> 24) == 255
+                        && rx0 <= 0.0
+                        && ry0 <= 0.0
+                        && rx1 >= tile_f
+                        && ry1 >= tile_f
+                        && !scratch.active_is_knockout
+                        && !scratch.active_is_non_isolated
+                    {
+                        let mut run_end = offset + 1;
+                        let mut last_col = style.fill_color;
+                        while run_end < styles.len() {
+                            if let Some(c) = is_opaque_full_tile_rect(run_end) {
+                                last_col = c;
+                                run_end += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if run_end - offset > 64 {
+                            tile_out.fill(last_col);
+                            offset = run_end;
+                            continue;
+                        }
+                    }
+
+                    // ISO 32000-1 §10.6.5: coalesce consecutive tiny (<= 2x2 px) opaque
+                    // axis-aligned filled rects in a single f32 coverage buffer so subpixel
+                    // micro-rect grids accumulate full coverage cleanly.
+                    if (style.fill_color >> 24) == 255
+                        && !scratch.active_is_knockout
+                        && !scratch.active_is_non_isolated
+                        && (rx1 - rx0) <= 2.0
+                        && (ry1 - ry0) <= 2.0
+                    {
+                        let target_col = style.fill_color;
+                        let try_extract_tiny_aa_rect = |off: usize| -> Option<[f32; 4]> {
+                            let st = styles.get(off)?;
+                            let p_idx = start + off;
+                            if st.paint_mode != PaintMode::Fill
+                                || st.fill_color != target_col
+                                || st.clip_id != 0
+                                || dl.paths.smask_id(p_idx) != 0
+                                || dl.paths.fill_pattern(p_idx) != 0
+                                || dl.paths.blend_mode(p_idx) != BlendMode::Normal
+                            {
+                                return None;
+                            }
+                            let vs = st.verb_start as usize;
+                            let ve = vs.checked_add(st.verb_count as usize)?;
+                            if dl.paths.verbs.get(vs..ve)?
+                                != [VERB_MOVE, VERB_LINE, VERB_LINE, VERB_LINE, VERB_CLOSE]
+                            {
+                                return None;
+                            }
+                            let cs = st.coord_start as usize;
+                            let &[ax0, ay0, ax1, ay1, ax2, ay2, ax3, ay3] =
+                                coords.get(cs..cs + 8)?
+                            else {
+                                return None;
+                            };
+                            let qx0 = view.map_x(ax0);
+                            let qy0 = view.map_y(ay0);
+                            let qx1 = view.map_x(ax1);
+                            let qy1 = view.map_y(ay1);
+                            let qx2 = view.map_x(ax2);
+                            let qy2 = view.map_y(ay2);
+                            let qx3 = view.map_x(ax3);
+                            let qy3 = view.map_y(ay3);
+                            if !(qx0.is_finite()
+                                && qy0.is_finite()
+                                && qx1.is_finite()
+                                && qy1.is_finite()
+                                && qx2.is_finite()
+                                && qy2.is_finite()
+                                && qx3.is_finite()
+                                && qy3.is_finite())
+                            {
+                                return None;
+                            }
+                            let hf = (qy0 - qy1).abs() <= 1e-4
+                                && (qx1 - qx2).abs() <= 1e-4
+                                && (qy2 - qy3).abs() <= 1e-4
+                                && (qx3 - qx0).abs() <= 1e-4;
+                            let vf = (qx0 - qx1).abs() <= 1e-4
+                                && (qy1 - qy2).abs() <= 1e-4
+                                && (qx2 - qx3).abs() <= 1e-4
+                                && (qy3 - qy0).abs() <= 1e-4;
+                            if !(hf || vf) {
+                                return None;
+                            }
+                            let bx0 = qx0.min(qx2);
+                            let by0 = qy0.min(qy2);
+                            let bx1 = qx0.max(qx2);
+                            let by1 = qy0.max(qy2);
+                            if (bx1 - bx0) <= 2.0 && (by1 - by0) <= 2.0 {
+                                Some([bx0, by0, bx1, by1])
+                            } else {
+                                None
+                            }
+                        };
+
+                        if try_extract_tiny_aa_rect(offset + 1).is_some() {
+                            let mut cov_acc = scratch.take_f32_buf();
+                            cov_acc.fill(0.0);
+                            let mut min_px = TILE_SIZE;
+                            let mut min_py = TILE_SIZE;
+                            let mut max_px = 0usize;
+                            let mut max_py = 0usize;
+                            let mut accum_tiny = |bx0: f32, by0: f32, bx1: f32, by1: f32| {
+                                let cx0 = bx0.clamp(0.0, tile_f);
+                                let cy0 = by0.clamp(0.0, tile_f);
+                                let cx1 = bx1.clamp(0.0, tile_f);
+                                let cy1 = by1.clamp(0.0, tile_f);
+                                if cx1 <= cx0 || cy1 <= cy0 {
+                                    return;
+                                }
+                                let ys = cy0.floor() as usize;
+                                let ye = (cy1.ceil() as usize).min(TILE_SIZE);
+                                let xs = cx0.floor() as usize;
+                                let xe = (cx1.ceil() as usize).min(TILE_SIZE);
+                                if xs < xe && ys < ye {
+                                    min_px = min_px.min(xs);
+                                    min_py = min_py.min(ys);
+                                    max_px = max_px.max(xe);
+                                    max_py = max_py.max(ye);
+                                }
+                                for py in ys..ye {
+                                    let cy = (((py + 1) as f32).min(cy1) - (py as f32).max(cy0))
+                                        .clamp(0.0, 1.0);
+                                    if cy <= 0.0 {
+                                        continue;
+                                    }
+                                    let row = py * TILE_SIZE;
+                                    for px in xs..xe {
+                                        let cx = (((px + 1) as f32).min(cx1)
+                                            - (px as f32).max(cx0))
+                                        .clamp(0.0, 1.0);
+                                        if cx > 0.0 {
+                                            let idx = row + px;
+                                            cov_acc[idx] = (cov_acc[idx] + cx * cy).min(1.0);
+                                        }
+                                    }
+                                }
+                            };
+                            accum_tiny(rx0, ry0, rx1, ry1);
+                            let mut run_end = offset + 1;
+                            while run_end < styles.len() {
+                                if let Some([bx0, by0, bx1, by1]) =
+                                    try_extract_tiny_aa_rect(run_end)
+                                {
+                                    accum_tiny(bx0, by0, bx1, by1);
+                                    run_end += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            let [sr, sg, sb, _] = target_col.to_le_bytes();
+                            let (sr, sg, sb) = (u16::from(sr), u16::from(sg), u16::from(sb));
+                            for py in min_py..max_py {
+                                let row = py * TILE_SIZE;
+                                for px in min_px..max_px {
+                                    let idx = row + px;
+                                    let c = cov_acc[idx];
+                                    if c > 0.0 {
+                                        let q = ((c * 255.0 + 0.5) as u16).clamp(1, 255);
+                                        tile_out[idx] =
+                                            blend_pixel_u16(sr, sg, sb, q, tile_out[idx]);
+                                    }
+                                }
+                            }
+                            scratch.put_f32_buf(cov_acc);
+                            offset = run_end;
+                            continue;
+                        }
+                    }
+
+                    // Do NOT charge pixel_budget on O(1) fast-path axis-aligned rects.
+                    fill_axis_aligned_rect_active(
+                        rx0,
+                        ry0,
+                        rx1,
+                        ry1,
+                        style.fill_color,
+                        scratch.active_knockout_init.as_deref(),
+                        scratch.active_group_alpha.as_deref_mut(),
+                        scratch.active_is_non_isolated,
+                        scratch.active_is_knockout,
+                        tile_out,
+                    );
+                    offset += 1;
                     continue;
                 }
             }
@@ -2219,21 +5583,240 @@ fn render_path_batch(
             }
         }
 
+        if needs_stroke
+            && !needs_fill
+            && scratch.stroke_segs.len() == 1
+            && scratch.subpaths.len() == 1
+            && scratch.stroke_dots.is_empty()
+        {
+            let [x0, y0, x1, y1] = scratch.stroke_segs[0];
+            if clip_segment_to_box(x0, y0, x1, y1, -pad, -pad, tile_f + pad, tile_f + pad).is_none()
+            {
+                offset += 1;
+                continue;
+            }
+        }
+
         let use_clip = ensure_clip_mask(dl, style.clip_id, view, scratch);
+        let use_smask = ensure_soft_mask(
+            dl,
+            smask_id,
+            view,
+            registry,
+            atlas,
+            images,
+            scratch,
+            pattern_depth,
+            smask_depth,
+        );
+
+        let mut dashed = false;
+        let mut dash_duty = 1.0f32;
+        let mut dash_segs = core::mem::take(&mut scratch.dash_segs);
+        let mut dash_sps = core::mem::take(&mut scratch.dash_sps);
+        let mut dash_pat = core::mem::take(&mut scratch.dash_pat);
+        if needs_stroke && !dash_slice.is_empty() && !scratch.stroke_segs.is_empty() {
+            let duty = apply_dash_pattern(
+                &scratch.stroke_segs,
+                &scratch.subpaths,
+                dash_slice,
+                dash.phase,
+                view.zoom,
+                pad,
+                &mut dash_pat,
+                &mut dash_segs,
+                &mut dash_sps,
+            );
+            if duty < 1.0 {
+                dash_duty = duty;
+            } else {
+                dashed = true;
+            }
+        }
+
+        // ISO 32000-1 §11.7.4.4: Knockout FillStroke (`B`/`B*`/`b`/`b*`) when stroke or fill
+        // is translucent, subpixel-dashed, or uses a non-Normal blend mode.
+        let fill_a = (style.fill_color >> 24) as u8;
+        let orig_stroke_color = style.stroke_color;
+        let stroke_a = (orig_stroke_color >> 24) as u8;
+        if needs_fill
+            && needs_stroke
+            && fill_pat == 0
+            && stroke_pat == 0
+            && !scratch.fill_edges.is_empty()
+            && (!scratch.stroke_segs.is_empty()
+                || (!scratch.stroke_dots.is_empty() && style.line_cap == 1))
+            && (stroke_a < 255
+                || fill_a < 255
+                || dash_duty < 1.0
+                || blend_mode != BlendMode::Normal)
+        {
+            let fill_edges = core::mem::take(&mut scratch.fill_edges);
+            let segs = core::mem::take(&mut scratch.stroke_segs);
+            let subpaths = core::mem::take(&mut scratch.subpaths);
+            let dots = core::mem::take(&mut scratch.stroke_dots);
+            let mut stroke_edges = core::mem::take(&mut scratch.stroke_edges);
+            if dashed {
+                expand_stroke_subpaths(
+                    &dash_segs,
+                    &dash_sps,
+                    half_w,
+                    style.line_cap,
+                    style.line_join,
+                    style.miter_limit,
+                    &mut stroke_edges,
+                );
+            } else {
+                expand_stroke_subpaths(
+                    &segs,
+                    &subpaths,
+                    half_w,
+                    style.line_cap,
+                    style.line_join,
+                    style.miter_limit,
+                    &mut stroke_edges,
+                );
+            }
+            if style.line_cap == 1 && !dots.is_empty() {
+                for &[cx, cy] in &dots {
+                    if cx + half_w >= 0.0
+                        && cx - half_w <= tile_f
+                        && cy + half_w >= 0.0
+                        && cy - half_w <= tile_f
+                    {
+                        push_circle_poly(cx, cy, half_w, &mut stroke_edges);
+                    }
+                }
+            }
+            let est_area = edge_bbox_area_clamped(&fill_edges)
+                .saturating_add(edge_bbox_area_clamped(&stroke_edges));
+            *pixel_budget = pixel_budget.saturating_add(est_area);
+
+            let mut fill_cov = scratch.take_u8_buf();
+            let mut stroke_cov = scratch.take_u8_buf();
+            rasterize_edges_to_cov_buf(
+                &fill_edges,
+                style.fill_rule,
+                use_clip,
+                use_smask,
+                scratch,
+                &mut fill_cov,
+            );
+            rasterize_edges_to_cov_buf(
+                &stroke_edges,
+                FillRule::NonZero,
+                use_clip,
+                use_smask,
+                scratch,
+                &mut stroke_cov,
+            );
+
+            let [fr, fg, fb, fa] = style.fill_color.to_le_bytes();
+            let [sr, sg, sb, sa] = orig_stroke_color.to_le_bytes();
+            let is_non_iso = scratch.active_is_non_isolated;
+            let is_ko = scratch.active_is_knockout;
+            for i in 0..TILE_PIXELS {
+                let fc_u8 = fill_cov[i];
+                let sc_u8 = stroke_cov[i];
+                if fc_u8 == 0 && sc_u8 == 0 {
+                    continue;
+                }
+                let fc = f32::from(fc_u8) / 255.0;
+                let sc = (f32::from(sc_u8) / 255.0) * dash_duty;
+                let ws = sc.clamp(0.0, 1.0);
+                let wf = (fc * (1.0 - ws)).clamp(0.0, 1.0 - ws);
+                let wb = (1.0 - ws - wf).max(0.0);
+                let p_bg = tile_out[i];
+                let orig_ga = scratch.active_group_alpha.as_ref().map_or(0.0, |ga| ga[i]);
+                let ko_bg = scratch.active_knockout_init.as_ref().map(|k| k[i]);
+                let (p_fill, ga_fill) = if wf > 0.0 {
+                    eval_single_pixel_blend(
+                        p_bg, orig_ga, fr, fg, fb, fa, 255, blend_mode, ko_bg, is_non_iso, is_ko,
+                    )
+                } else {
+                    (p_bg, orig_ga)
+                };
+                let (p_stroke, ga_stroke) = if ws > 0.0 {
+                    eval_single_pixel_blend(
+                        p_bg, orig_ga, sr, sg, sb, sa, 255, blend_mode, ko_bg, is_non_iso, is_ko,
+                    )
+                } else {
+                    (p_bg, orig_ga)
+                };
+                let bg_b = p_bg.to_le_bytes();
+                let fl_b = p_fill.to_le_bytes();
+                let st_b = p_stroke.to_le_bytes();
+                let mut out_b = [0u8; 4];
+                for c in 0..4 {
+                    out_b[c] = (ws * f32::from(st_b[c])
+                        + wf * f32::from(fl_b[c])
+                        + wb * f32::from(bg_b[c])
+                        + 0.5)
+                        .clamp(0.0, 255.0) as u8;
+                }
+                tile_out[i] = u32::from_le_bytes(out_b);
+                if let Some(ga) = scratch.active_group_alpha.as_deref_mut() {
+                    ga[i] = (ws * ga_stroke + wf * ga_fill + wb * orig_ga).clamp(0.0, 1.0);
+                }
+            }
+
+            scratch.put_u8_buf(fill_cov);
+            scratch.put_u8_buf(stroke_cov);
+            scratch.fill_edges = fill_edges;
+            scratch.stroke_edges = stroke_edges;
+            scratch.stroke_dots = dots;
+            scratch.stroke_segs = segs;
+            scratch.subpaths = subpaths;
+            scratch.dash_pat = dash_pat;
+            scratch.dash_sps = dash_sps;
+            scratch.dash_segs = dash_segs;
+            offset += 1;
+            continue;
+        }
 
         if needs_fill && !scratch.fill_edges.is_empty() {
             let edges = core::mem::take(&mut scratch.fill_edges);
             let est_area = edge_bbox_area_clamped(&edges);
             *pixel_budget = pixel_budget.saturating_add(est_area);
-            rasterize_edges_to_tile(
-                &edges,
-                style.fill_rule,
-                style.fill_color,
-                blend_mode,
-                use_clip,
-                scratch,
-                tile_out,
-            );
+            if fill_pat != 0 {
+                let mut cov_buf = scratch.take_u8_buf();
+                if rasterize_edges_to_cov_buf(
+                    &edges,
+                    style.fill_rule,
+                    use_clip,
+                    use_smask,
+                    scratch,
+                    &mut cov_buf,
+                ) {
+                    render_patterned_coverage(
+                        dl,
+                        fill_pat,
+                        &cov_buf,
+                        style.fill_color,
+                        blend_mode,
+                        view,
+                        registry,
+                        atlas,
+                        images,
+                        scratch,
+                        tile_out,
+                        pattern_depth,
+                        smask_depth,
+                    );
+                }
+                scratch.put_u8_buf(cov_buf);
+            } else {
+                rasterize_edges_to_tile(
+                    &edges,
+                    style.fill_rule,
+                    style.fill_color,
+                    blend_mode,
+                    use_clip,
+                    use_smask,
+                    scratch,
+                    tile_out,
+                );
+            }
             scratch.fill_edges = edges;
         }
 
@@ -2244,31 +5827,247 @@ fn render_path_batch(
             let segs = core::mem::take(&mut scratch.stroke_segs);
             let subpaths = core::mem::take(&mut scratch.subpaths);
             let dots = core::mem::take(&mut scratch.stroke_dots);
-            let mut stroke_color = style.stroke_color;
-            let mut dashed = false;
-            let mut dash_segs = core::mem::take(&mut scratch.dash_segs);
-            let mut dash_sps = core::mem::take(&mut scratch.dash_sps);
-            let mut dash_pat = core::mem::take(&mut scratch.dash_pat);
-            if !dash_slice.is_empty() && !segs.is_empty() {
-                let duty = apply_dash_pattern(
-                    &segs,
-                    &subpaths,
-                    dash_slice,
-                    dash.phase,
-                    view.zoom,
-                    &mut dash_pat,
-                    &mut dash_segs,
-                    &mut dash_sps,
-                );
-                if duty < 1.0 {
-                    let [r, g, b, a] = stroke_color.to_le_bytes();
-                    let na = (f32::from(a) * duty + 0.5) as u8;
-                    stroke_color = rgba8(r, g, b, na);
-                } else {
-                    dashed = true;
+            let mut stroke_color = orig_stroke_color;
+            if dash_duty < 1.0 {
+                let [r, g, b, a] = stroke_color.to_le_bytes();
+                let na = (f32::from(a) * dash_duty + 0.5) as u8;
+                stroke_color = rgba8(r, g, b, na);
+            }
+
+            // Fast path for massive grids of stroked axis-aligned mitered rectangles (>256 subpaths).
+            if !dashed
+                && style.line_join == 0
+                && style.miter_limit >= 1.414
+                && subpaths.len() > 256
+                && dots.is_empty()
+            {
+                let mut all_aa_rects = true;
+                for &(s_start, s_end, closed) in &subpaths {
+                    if !closed || s_end - s_start != 4 {
+                        all_aa_rects = false;
+                        break;
+                    }
+                    let s0 = segs[s_start];
+                    let s1 = segs[s_start + 1];
+                    let s2 = segs[s_start + 2];
+                    let s3 = segs[s_start + 3];
+                    let h0 = (s0[1] - s0[3]).abs() <= 1e-4
+                        && (s1[0] - s1[2]).abs() <= 1e-4
+                        && (s2[1] - s2[3]).abs() <= 1e-4
+                        && (s3[0] - s3[2]).abs() <= 1e-4;
+                    let v0 = (s0[0] - s0[2]).abs() <= 1e-4
+                        && (s1[1] - s1[3]).abs() <= 1e-4
+                        && (s2[0] - s2[2]).abs() <= 1e-4
+                        && (s3[1] - s3[3]).abs() <= 1e-4;
+                    if !(h0 || v0) {
+                        all_aa_rects = false;
+                        break;
+                    }
+                }
+                if all_aa_rects {
+                    let mut cov_acc = scratch.take_f32_buf();
+                    cov_acc.fill(0.0);
+                    let mut min_px = TILE_SIZE;
+                    let mut min_py = TILE_SIZE;
+                    let mut max_px = 0usize;
+                    let mut max_py = 0usize;
+                    let mut accum_rect = |rx0: f32, ry0: f32, rx1: f32, ry1: f32| {
+                        let cx0 = rx0.clamp(0.0, tile_f);
+                        let cy0 = ry0.clamp(0.0, tile_f);
+                        let cx1 = rx1.clamp(0.0, tile_f);
+                        let cy1 = ry1.clamp(0.0, tile_f);
+                        if cx1 <= cx0 || cy1 <= cy0 {
+                            return;
+                        }
+                        let ys = cy0.floor() as usize;
+                        let ye = (cy1.ceil() as usize).min(TILE_SIZE);
+                        let xs = cx0.floor() as usize;
+                        let xe = (cx1.ceil() as usize).min(TILE_SIZE);
+                        if xs < xe && ys < ye {
+                            min_px = min_px.min(xs);
+                            min_py = min_py.min(ys);
+                            max_px = max_px.max(xe);
+                            max_py = max_py.max(ye);
+                        }
+                        for py in ys..ye {
+                            let cy =
+                                (((py + 1) as f32).min(cy1) - (py as f32).max(cy0)).clamp(0.0, 1.0);
+                            if cy <= 0.0 {
+                                continue;
+                            }
+                            let row = py * TILE_SIZE;
+                            for px in xs..xe {
+                                let cx = (((px + 1) as f32).min(cx1) - (px as f32).max(cx0))
+                                    .clamp(0.0, 1.0);
+                                if cx > 0.0 {
+                                    let idx = row + px;
+                                    cov_acc[idx] = (cov_acc[idx] + cx * cy).min(1.0);
+                                }
+                            }
+                        }
+                    };
+                    for &(s_start, s_end, _) in &subpaths {
+                        let mut bx0 = f32::INFINITY;
+                        let mut by0 = f32::INFINITY;
+                        let mut bx1 = f32::NEG_INFINITY;
+                        let mut by1 = f32::NEG_INFINITY;
+                        for seg in &segs[s_start..s_end] {
+                            bx0 = bx0.min(seg[0]).min(seg[2]);
+                            by0 = by0.min(seg[1]).min(seg[3]);
+                            bx1 = bx1.max(seg[0]).max(seg[2]);
+                            by1 = by1.max(seg[1]).max(seg[3]);
+                        }
+                        let ox0 = bx0 - half_w;
+                        let oy0 = by0 - half_w;
+                        let ox1 = bx1 + half_w;
+                        let oy1 = by1 + half_w;
+                        if ox1 <= 0.0 || oy1 <= 0.0 || ox0 >= tile_f || oy0 >= tile_f {
+                            continue;
+                        }
+                        if bx1 - bx0 <= 2.0 * half_w || by1 - by0 <= 2.0 * half_w {
+                            accum_rect(ox0, oy0, ox1, oy1);
+                        } else {
+                            let ix0 = bx0 + half_w;
+                            let iy0 = by0 + half_w;
+                            let ix1 = bx1 - half_w;
+                            let iy1 = by1 - half_w;
+                            accum_rect(ox0, oy0, ox1, iy0);
+                            accum_rect(ox0, iy1, ox1, oy1);
+                            accum_rect(ox0, iy0, ix0, iy1);
+                            accum_rect(ix1, iy0, ox1, iy1);
+                        }
+                    }
+
+                    if stroke_pat != 0 {
+                        let mut cov_u8 = scratch.take_u8_buf();
+                        cov_u8.fill(0);
+                        for py in min_py..max_py {
+                            let row = py * TILE_SIZE;
+                            for px in min_px..max_px {
+                                let idx = row + px;
+                                let c = cov_acc[idx];
+                                if c > 0.0 {
+                                    let mut q = ((c * 255.0 + 0.5) as u16).clamp(1, 255);
+                                    if use_clip {
+                                        q = div255_u16(q * u16::from(scratch.clip_mask[idx]));
+                                    }
+                                    if use_smask {
+                                        q = div255_u16(q * u16::from(scratch.smask_buf[idx]));
+                                    }
+                                    cov_u8[idx] = q as u8;
+                                }
+                            }
+                        }
+                        render_patterned_coverage(
+                            dl,
+                            stroke_pat,
+                            &cov_u8,
+                            stroke_color,
+                            blend_mode,
+                            view,
+                            registry,
+                            atlas,
+                            images,
+                            scratch,
+                            tile_out,
+                            pattern_depth,
+                            smask_depth,
+                        );
+                        scratch.put_u8_buf(cov_u8);
+                    } else {
+                        let [sr, sg, sb, sa] = stroke_color.to_le_bytes();
+                        let fast_unclipped = !use_clip
+                            && !use_smask
+                            && blend_mode == BlendMode::Normal
+                            && !scratch.active_is_knockout
+                            && !scratch.active_is_non_isolated;
+                        let (sr16, sg16, sb16, sa16) =
+                            (u16::from(sr), u16::from(sg), u16::from(sb), u16::from(sa));
+                        for py in min_py..max_py {
+                            let row = py * TILE_SIZE;
+                            for px in min_px..max_px {
+                                let idx = row + px;
+                                let c = cov_acc[idx];
+                                if c <= 0.0 {
+                                    continue;
+                                }
+                                let mut q = ((c * 255.0 + 0.5) as u16).clamp(1, 255);
+                                if fast_unclipped {
+                                    let eff_a = div255_u16(sa16 * q);
+                                    tile_out[idx] =
+                                        blend_pixel_u16(sr16, sg16, sb16, eff_a, tile_out[idx]);
+                                } else {
+                                    if use_clip {
+                                        q = div255_u16(q * u16::from(scratch.clip_mask[idx]));
+                                    }
+                                    if use_smask {
+                                        q = div255_u16(q * u16::from(scratch.smask_buf[idx]));
+                                    }
+                                    if q > 0 {
+                                        blend_single_pixel_into_active(
+                                            tile_out,
+                                            idx,
+                                            sr,
+                                            sg,
+                                            sb,
+                                            sa,
+                                            q as u8,
+                                            blend_mode,
+                                            scratch.active_knockout_init.as_deref(),
+                                            scratch.active_group_alpha.as_deref_mut(),
+                                            scratch.active_is_non_isolated,
+                                            scratch.active_is_knockout,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    scratch.put_f32_buf(cov_acc);
+                    scratch.dash_pat = dash_pat;
+                    scratch.dash_sps = dash_sps;
+                    scratch.dash_segs = dash_segs;
+                    scratch.stroke_dots = dots;
+                    scratch.stroke_segs = segs;
+                    scratch.subpaths = subpaths;
+                    offset += 1;
+                    continue;
                 }
             }
+
+            if !dashed
+                && segs.len() == 1
+                && subpaths.len() == 1
+                && !subpaths[0].2
+                && dots.is_empty()
+                && stroke_pat == 0
+                && half_w >= 0.75
+                && (style.line_cap == 0 || style.line_cap == 2)
+            {
+                render_single_segment_stroke_fast(
+                    segs[0],
+                    half_w,
+                    style.line_cap,
+                    stroke_color,
+                    blend_mode,
+                    use_clip,
+                    use_smask,
+                    scratch,
+                    tile_out,
+                );
+                scratch.dash_pat = dash_pat;
+                scratch.dash_sps = dash_sps;
+                scratch.dash_segs = dash_segs;
+                scratch.stroke_dots = dots;
+                scratch.stroke_segs = segs;
+                scratch.subpaths = subpaths;
+                offset += 1;
+                continue;
+            }
+
             let mut edges = core::mem::take(&mut scratch.stroke_edges);
+            edges.clear();
             if dashed {
                 expand_stroke_subpaths(
                     &dash_segs,
@@ -2279,6 +6078,44 @@ fn render_path_batch(
                     style.miter_limit,
                     &mut edges,
                 );
+            } else if segs.len() == 1 && subpaths.len() == 1 && !subpaths[0].2 && dots.is_empty() {
+                let [x0, y0, x1, y1] = segs[0];
+                let margin = half_w * 2.0 + 2.0;
+                if let Some((t0, t1)) = clip_segment_to_box(
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    -margin,
+                    -margin,
+                    tile_f + margin,
+                    tile_f + margin,
+                ) {
+                    if t0 > 0.0 || t1 < 1.0 {
+                        let dx = x1 - x0;
+                        let dy = y1 - y0;
+                        let clamped = [[x0 + dx * t0, y0 + dy * t0, x0 + dx * t1, y0 + dy * t1]];
+                        expand_stroke_subpaths(
+                            &clamped,
+                            &subpaths,
+                            half_w,
+                            style.line_cap,
+                            style.line_join,
+                            style.miter_limit,
+                            &mut edges,
+                        );
+                    } else {
+                        expand_stroke_subpaths(
+                            &segs,
+                            &subpaths,
+                            half_w,
+                            style.line_cap,
+                            style.line_join,
+                            style.miter_limit,
+                            &mut edges,
+                        );
+                    }
+                }
             } else {
                 expand_stroke_subpaths(
                     &segs,
@@ -2304,24 +6141,55 @@ fn render_path_batch(
             if !edges.is_empty() {
                 let est_area = edge_bbox_area_clamped(&edges);
                 *pixel_budget = pixel_budget.saturating_add(est_area);
-                rasterize_edges_to_tile(
-                    &edges,
-                    FillRule::NonZero,
-                    stroke_color,
-                    blend_mode,
-                    use_clip,
-                    scratch,
-                    tile_out,
-                );
+                if stroke_pat != 0 {
+                    let mut cov_buf = scratch.take_u8_buf();
+                    if rasterize_edges_to_cov_buf(
+                        &edges,
+                        FillRule::NonZero,
+                        use_clip,
+                        use_smask,
+                        scratch,
+                        &mut cov_buf,
+                    ) {
+                        render_patterned_coverage(
+                            dl,
+                            stroke_pat,
+                            &cov_buf,
+                            stroke_color,
+                            blend_mode,
+                            view,
+                            registry,
+                            atlas,
+                            images,
+                            scratch,
+                            tile_out,
+                            pattern_depth,
+                            smask_depth,
+                        );
+                    }
+                    scratch.put_u8_buf(cov_buf);
+                } else {
+                    rasterize_edges_to_tile(
+                        &edges,
+                        FillRule::NonZero,
+                        stroke_color,
+                        blend_mode,
+                        use_clip,
+                        use_smask,
+                        scratch,
+                        tile_out,
+                    );
+                }
             }
-            scratch.dash_pat = dash_pat;
-            scratch.dash_sps = dash_sps;
-            scratch.dash_segs = dash_segs;
+            scratch.stroke_edges = edges;
             scratch.stroke_dots = dots;
             scratch.stroke_segs = segs;
             scratch.subpaths = subpaths;
-            scratch.stroke_edges = edges;
         }
+        scratch.dash_pat = dash_pat;
+        scratch.dash_sps = dash_sps;
+        scratch.dash_segs = dash_segs;
+        offset += 1;
     }
 }
 
@@ -2343,14 +6211,356 @@ fn edge_bbox_area_clamped(edges: &[[f32; 4]]) -> usize {
     w.saturating_mul(h)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_glyph_direct_vector(
+    dl: &DisplayList,
+    idx: usize,
+    view: TileView,
+    registry: &FontRegistry,
+    atlas: &mut GlyphAtlas,
+    images: &[DecodedImage<'_>],
+    scratch: &mut RasterScratch,
+    tile_out: &mut [u32; TILE_PIXELS],
+    pattern_depth: u8,
+    smask_depth: u8,
+) {
+    let render_mode = dl.glyphs.render_modes.get(idx).copied().unwrap_or(0);
+    if render_mode == 3 || render_mode == 7 {
+        return;
+    }
+    let do_fill = matches!(render_mode, 0 | 2 | 4 | 6);
+    let do_stroke = matches!(render_mode, 1 | 2 | 5 | 6);
+    if !do_fill && !do_stroke {
+        return;
+    }
+
+    let font_id = dl.glyphs.font_id[idx];
+    let Some(font) = registry.get(font_id) else {
+        return;
+    };
+    let gid = dl.glyphs.glyph_id[idx];
+    let flags = dl.glyphs.flags.get(idx).copied().unwrap_or(0);
+    let raw_gid = (flags & GLYPH_FLAG_RAW_GID) != 0;
+
+    let mut outline = core::mem::take(&mut scratch.outline_scratch);
+    outline.segs.clear();
+    let has_outline = if raw_gid || !matches!(font.face, FontFace::SystemTrueType(_)) {
+        font.glyph_outline_by_gid(gid, &mut outline)
+    } else {
+        let cp = font
+            .to_unicode
+            .as_ref()
+            .and_then(|tu| tu.map_code(gid))
+            .and_then(|s| s.chars().next())
+            .map(u32::from)
+            .unwrap_or(gid);
+        font.face.glyph_outline_unicode(cp, &mut outline)
+    };
+    if !has_outline || outline.segs.is_empty() {
+        scratch.outline_scratch = outline;
+        return;
+    }
+
+    let upm = font.units_per_em().max(1.0);
+    let inv_upm = 1.0 / upm;
+    let m = dl
+        .glyphs
+        .matrices
+        .get(idx)
+        .copied()
+        .map(Matrix2D::from_array)
+        .unwrap_or_else(|| {
+            let s = dl.glyphs.scale[idx];
+            Matrix2D::new(s, 0.0, 0.0, s, dl.glyphs.x[idx], dl.glyphs.y[idx])
+        });
+    let map_pt = |gx: f32, gy: f32| -> [f32; 2] {
+        let (px, py) = m.transform_point(gx * inv_upm, gy * inv_upm);
+        [view.map_x(px), view.map_y(py)]
+    };
+
+    scratch.fill_edges.clear();
+    scratch.stroke_segs.clear();
+    scratch.subpaths.clear();
+    let mut start = [0.0f32; 2];
+    let mut cur = [0.0f32; 2];
+    let mut has_contour = false;
+    let mut contour_closed = false;
+    let mut sp_start = 0usize;
+
+    for &seg in &outline.segs {
+        match seg {
+            OutlineSeg::MoveTo(x, y) => {
+                if has_contour {
+                    if !contour_closed && do_fill {
+                        push_segment(scratch, true, false, cur, start);
+                    }
+                    if do_stroke && scratch.stroke_segs.len() > sp_start {
+                        scratch.subpaths.push((
+                            sp_start,
+                            scratch.stroke_segs.len(),
+                            contour_closed,
+                        ));
+                    }
+                }
+                let p = map_pt(x, y);
+                sp_start = scratch.stroke_segs.len();
+                if p[0].is_finite() && p[1].is_finite() {
+                    start = p;
+                    cur = p;
+                    has_contour = true;
+                    contour_closed = false;
+                } else {
+                    has_contour = false;
+                }
+            }
+            OutlineSeg::LineTo(x, y) => {
+                let p = map_pt(x, y);
+                if has_contour {
+                    push_segment(scratch, do_fill, do_stroke, cur, p);
+                    if p[0].is_finite() && p[1].is_finite() {
+                        cur = p;
+                    }
+                    contour_closed = false;
+                } else if p[0].is_finite() && p[1].is_finite() {
+                    start = p;
+                    cur = p;
+                    sp_start = scratch.stroke_segs.len();
+                    has_contour = true;
+                    contour_closed = false;
+                }
+            }
+            OutlineSeg::QuadTo(cx, cy, x, y) => {
+                if has_contour {
+                    let q = map_pt(cx, cy);
+                    let p1 = map_pt(x, y);
+                    let c1 = [
+                        cur[0] + (2.0 / 3.0) * (q[0] - cur[0]),
+                        cur[1] + (2.0 / 3.0) * (q[1] - cur[1]),
+                    ];
+                    let c2 = [
+                        p1[0] + (2.0 / 3.0) * (q[0] - p1[0]),
+                        p1[1] + (2.0 / 3.0) * (q[1] - p1[1]),
+                    ];
+                    flatten_cubic_path(scratch, do_fill, do_stroke, cur, c1, c2, p1, 0);
+                    if p1[0].is_finite() && p1[1].is_finite() {
+                        cur = p1;
+                    }
+                    contour_closed = false;
+                }
+            }
+            OutlineSeg::CubicTo(c1x, c1y, c2x, c2y, x, y) => {
+                if has_contour {
+                    let c1 = map_pt(c1x, c1y);
+                    let c2 = map_pt(c2x, c2y);
+                    let p1 = map_pt(x, y);
+                    flatten_cubic_path(scratch, do_fill, do_stroke, cur, c1, c2, p1, 0);
+                    if p1[0].is_finite() && p1[1].is_finite() {
+                        cur = p1;
+                    }
+                    contour_closed = false;
+                }
+            }
+            OutlineSeg::Close => {
+                if has_contour {
+                    push_segment(scratch, do_fill, do_stroke, cur, start);
+                    if do_stroke && scratch.stroke_segs.len() > sp_start {
+                        scratch
+                            .subpaths
+                            .push((sp_start, scratch.stroke_segs.len(), true));
+                        sp_start = scratch.stroke_segs.len();
+                    }
+                    cur = start;
+                    contour_closed = true;
+                }
+            }
+        }
+    }
+    if has_contour {
+        if !contour_closed && do_fill {
+            push_segment(scratch, true, false, cur, start);
+        }
+        if do_stroke && scratch.stroke_segs.len() > sp_start {
+            scratch
+                .subpaths
+                .push((sp_start, scratch.stroke_segs.len(), contour_closed));
+        }
+    }
+    scratch.outline_scratch = outline;
+
+    let clip_id = dl.glyphs.clip_id.get(idx).copied().unwrap_or(0);
+    let smask_id = dl.glyphs.smask_ids.get(idx).copied().unwrap_or(0);
+    let blend_mode = dl
+        .glyphs
+        .blend_modes
+        .get(idx)
+        .copied()
+        .unwrap_or(BlendMode::Normal);
+    let fill_color = dl.glyphs.color[idx];
+    let stroke_color = dl.glyphs.stroke_colors.get(idx).copied().unwrap_or(0);
+    let fill_pat = dl.glyphs.fill_patterns.get(idx).copied().unwrap_or(0);
+    let stroke_pat = dl.glyphs.stroke_patterns.get(idx).copied().unwrap_or(0);
+    let use_clip = ensure_clip_mask(dl, clip_id, view, scratch);
+    let use_smask = ensure_soft_mask(
+        dl,
+        smask_id,
+        view,
+        registry,
+        atlas,
+        images,
+        scratch,
+        pattern_depth,
+        smask_depth,
+    );
+
+    if do_fill && !scratch.fill_edges.is_empty() {
+        let edges = core::mem::take(&mut scratch.fill_edges);
+        if fill_pat != 0 {
+            let mut cov_buf = scratch.take_u8_buf();
+            if rasterize_edges_to_cov_buf(
+                &edges,
+                FillRule::NonZero,
+                use_clip,
+                use_smask,
+                scratch,
+                &mut cov_buf,
+            ) {
+                render_patterned_coverage(
+                    dl,
+                    fill_pat,
+                    &cov_buf,
+                    fill_color,
+                    blend_mode,
+                    view,
+                    registry,
+                    atlas,
+                    images,
+                    scratch,
+                    tile_out,
+                    pattern_depth,
+                    smask_depth,
+                );
+            }
+            scratch.put_u8_buf(cov_buf);
+        } else {
+            rasterize_edges_to_tile(
+                &edges,
+                FillRule::NonZero,
+                fill_color,
+                blend_mode,
+                use_clip,
+                use_smask,
+                scratch,
+                tile_out,
+            );
+        }
+        scratch.fill_edges = edges;
+    }
+
+    if do_stroke && !scratch.stroke_segs.is_empty() {
+        let segs = core::mem::take(&mut scratch.stroke_segs);
+        let subpaths = core::mem::take(&mut scratch.subpaths);
+        let line_width = dl.glyphs.line_widths.get(idx).copied().unwrap_or(1.0);
+        let raw_half = line_width * view.zoom * 0.5;
+        let half_w = if raw_half.is_finite() {
+            raw_half.max(0.5)
+        } else {
+            0.5
+        };
+        let pad = half_w * 10.0 + 2.0;
+        let mut s_color = stroke_color;
+        let dash_slice = dl.glyphs.dash_slice(idx);
+        let dash = dl.glyphs.dashes.get(idx).copied().unwrap_or_default();
+        let mut dashed = false;
+        let mut dash_segs = core::mem::take(&mut scratch.dash_segs);
+        let mut dash_sps = core::mem::take(&mut scratch.dash_sps);
+        let mut dash_pat = core::mem::take(&mut scratch.dash_pat);
+        if !dash_slice.is_empty() {
+            let duty = apply_dash_pattern(
+                &segs,
+                &subpaths,
+                dash_slice,
+                dash.phase,
+                view.zoom,
+                pad,
+                &mut dash_pat,
+                &mut dash_segs,
+                &mut dash_sps,
+            );
+            if duty < 1.0 {
+                let [r, g, b, a] = s_color.to_le_bytes();
+                s_color = rgba8(r, g, b, (f32::from(a) * duty + 0.5) as u8);
+            } else {
+                dashed = true;
+            }
+        }
+        let mut edges = core::mem::take(&mut scratch.stroke_edges);
+        if dashed {
+            expand_stroke_subpaths(&dash_segs, &dash_sps, half_w, 0, 0, 10.0, &mut edges);
+        } else {
+            expand_stroke_subpaths(&segs, &subpaths, half_w, 0, 0, 10.0, &mut edges);
+        }
+        if !edges.is_empty() {
+            if stroke_pat != 0 {
+                let mut cov_buf = scratch.take_u8_buf();
+                if rasterize_edges_to_cov_buf(
+                    &edges,
+                    FillRule::NonZero,
+                    use_clip,
+                    use_smask,
+                    scratch,
+                    &mut cov_buf,
+                ) {
+                    render_patterned_coverage(
+                        dl,
+                        stroke_pat,
+                        &cov_buf,
+                        s_color,
+                        blend_mode,
+                        view,
+                        registry,
+                        atlas,
+                        images,
+                        scratch,
+                        tile_out,
+                        pattern_depth,
+                        smask_depth,
+                    );
+                }
+                scratch.put_u8_buf(cov_buf);
+            } else {
+                rasterize_edges_to_tile(
+                    &edges,
+                    FillRule::NonZero,
+                    s_color,
+                    blend_mode,
+                    use_clip,
+                    use_smask,
+                    scratch,
+                    tile_out,
+                );
+            }
+        }
+        scratch.dash_pat = dash_pat;
+        scratch.dash_sps = dash_sps;
+        scratch.dash_segs = dash_segs;
+        scratch.stroke_edges = edges;
+        scratch.stroke_segs = segs;
+        scratch.subpaths = subpaths;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_glyph_batch(
     dl: &DisplayList,
     range: core::ops::Range<usize>,
     view: TileView,
     registry: &FontRegistry,
     atlas: &mut GlyphAtlas,
+    images: &[DecodedImage<'_>],
     scratch: &mut RasterScratch,
     tile_out: &mut [u32; TILE_PIXELS],
+    pattern_depth: u8,
+    smask_depth: u8,
 ) {
     let tile_i = TILE_SIZE as i32;
     let total = dl.glyphs.len();
@@ -2361,8 +6571,13 @@ fn render_glyph_batch(
     }
 
     for i in start..end {
+        let render_mode = dl.glyphs.render_modes.get(i).copied().unwrap_or(0);
+        if render_mode == 3 || render_mode == 7 {
+            continue;
+        }
         let color = dl.glyphs.color[i];
-        if (color >> 24) == 0 {
+        let stroke_color = dl.glyphs.stroke_colors.get(i).copied().unwrap_or(0);
+        if (color >> 24) == 0 && (stroke_color >> 24) == 0 && !scratch.active_is_knockout {
             continue;
         }
         let scale = dl.glyphs.scale[i];
@@ -2372,11 +6587,60 @@ fn render_glyph_batch(
             continue;
         }
         let scale_px = scale * view.zoom;
-        let margin = scale_px.clamp(16.0, 256.0) * 2.0;
+        let raw_lw_px = dl.glyphs.line_widths.get(i).copied().unwrap_or(0.0) * view.zoom;
+        let lw_px = if raw_lw_px.is_finite() {
+            raw_lw_px.max(0.0)
+        } else {
+            0.0
+        };
+        let margin = (scale_px * 3.0 + lw_px * 2.0).max(64.0);
         let tile_f = TILE_SIZE as f32;
         if tx < -margin || tx > tile_f + margin || ty < -margin || ty > tile_f + margin {
             continue;
         }
+
+        let blend_mode = dl
+            .glyphs
+            .blend_modes
+            .get(i)
+            .copied()
+            .unwrap_or(BlendMode::Normal);
+        let smask_id = dl.glyphs.smask_ids.get(i).copied().unwrap_or(0);
+        let fill_pat = dl.glyphs.fill_patterns.get(i).copied().unwrap_or(0);
+        let flags = dl.glyphs.flags.get(i).copied().unwrap_or(0);
+        let is_raw_gid = (flags & GLYPH_FLAG_RAW_GID) != 0;
+        let trm_ok = dl.glyphs.matrices.get(i).is_none_or(|m| {
+            m[1].abs() <= 1e-4
+                && m[2].abs() <= 1e-4
+                && m[0] > 0.0
+                && m[3] > 0.0
+                && (m[0] - m[3]).abs() < 1e-3
+        });
+
+        let use_atlas = scale_px <= 96.0
+            && render_mode == 0
+            && blend_mode == BlendMode::Normal
+            && smask_id == 0
+            && fill_pat == 0
+            && (flags & GLYPH_FLAG_DIRECT_VECTOR) == 0
+            && trm_ok;
+
+        if !use_atlas {
+            render_glyph_direct_vector(
+                dl,
+                i,
+                view,
+                registry,
+                atlas,
+                images,
+                scratch,
+                tile_out,
+                pattern_depth,
+                smask_depth,
+            );
+            continue;
+        }
+
         let quantized_size = GlyphKey::quantize_size(scale_px);
         if quantized_size == 0 {
             continue;
@@ -2386,7 +6650,7 @@ fn render_glyph_batch(
             glyph_id: dl.glyphs.glyph_id[i],
             quantized_size,
         };
-        let Some(g) = atlas.get_or_rasterize(key, registry) else {
+        let Some(g) = atlas.get_or_rasterize_gid(key, is_raw_gid, registry) else {
             continue;
         };
 
@@ -2422,35 +6686,44 @@ fn render_glyph_batch(
                 continue;
             }
             let row_base = (row_y as usize) * TILE_SIZE;
-            if use_clip {
+            let cov_slice = if use_clip {
                 scratch.clip_cov_row[..span_len].copy_from_slice(&src_row[src_x0..src_x1]);
                 simd_asm::apply_clip_mask(
                     &mut scratch.clip_cov_row[..span_len],
                     &scratch.clip_mask[row_base + dst_x0..row_base + dst_x1],
                 );
-                blend_coverage_src_over(
-                    &mut tile_out[row_base + dst_x0..row_base + dst_x1],
-                    &scratch.clip_cov_row[..span_len],
-                    color,
-                );
+                &scratch.clip_cov_row[..span_len]
             } else {
-                blend_coverage_src_over(
-                    &mut tile_out[row_base + dst_x0..row_base + dst_x1],
-                    &src_row[src_x0..src_x1],
-                    color,
-                );
-            }
+                &src_row[src_x0..src_x1]
+            };
+            blend_coverage_row_into_active(
+                &mut tile_out[row_base + dst_x0..row_base + dst_x1],
+                row_base + dst_x0,
+                cov_slice,
+                color,
+                BlendMode::Normal,
+                scratch.active_knockout_init.as_deref(),
+                scratch.active_group_alpha.as_deref_mut(),
+                scratch.active_is_non_isolated,
+                scratch.active_is_knockout,
+            );
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_shading_batch(
     dl: &DisplayList,
     start: usize,
     end: usize,
     view: TileView,
+    registry: &FontRegistry,
+    atlas: &mut GlyphAtlas,
+    images: &[DecodedImage<'_>],
     scratch: &mut RasterScratch,
     tile_out: &mut [u32; TILE_PIXELS],
+    pattern_depth: u8,
+    smask_depth: u8,
 ) {
     let Some(draws) = dl
         .shadings
@@ -2459,335 +6732,112 @@ fn render_shading_batch(
     else {
         return;
     };
-    let tile_i = TILE_SIZE as i32;
 
     for draw in draws {
-        if draw.alpha == 0 {
+        if draw.alpha == 0 && !scratch.active_is_knockout {
             continue;
         }
-        let (mut ix0, mut iy0, mut ix1, mut iy1) = (0i32, 0i32, tile_i, tile_i);
-        if let Some(bb) = draw.bbox {
-            let bx0 = view.map_x(bb[0]).min(view.map_x(bb[2]));
-            let bx1 = view.map_x(bb[0]).max(view.map_x(bb[2]));
-            let by0 = view.map_y(bb[1]).min(view.map_y(bb[3]));
-            let by1 = view.map_y(bb[1]).max(view.map_y(bb[3]));
-            ix0 = (bx0.floor() as i32).max(0);
-            ix1 = (bx1.ceil() as i32).min(tile_i);
-            iy0 = (by0.floor() as i32).max(0);
-            iy1 = (by1.ceil() as i32).min(tile_i);
-            if ix0 >= ix1 || iy0 >= iy1 {
-                continue;
+        if let ShadingKind::Mesh { mesh_idx } = draw.kind {
+            let use_clip = ensure_clip_mask(dl, draw.clip_id, view, scratch);
+            let use_smask = ensure_soft_mask(
+                dl,
+                draw.smask_id,
+                view,
+                registry,
+                atlas,
+                images,
+                scratch,
+                pattern_depth,
+                smask_depth,
+            );
+            let mut cov_buf = scratch.take_u8_buf();
+            let cov_opaque = !use_clip && !use_smask;
+            if cov_opaque {
+                cov_buf.fill(255);
+            } else if use_clip && !use_smask {
+                cov_buf.copy_from_slice(&scratch.clip_mask[..]);
+            } else if !use_clip && use_smask {
+                cov_buf.copy_from_slice(&scratch.smask_buf[..]);
+            } else {
+                cov_buf.copy_from_slice(&scratch.clip_mask[..]);
+                simd_asm::apply_clip_mask(&mut cov_buf[..], &scratch.smask_buf[..]);
             }
+            render_mesh_draw(
+                &dl.meshes,
+                mesh_idx,
+                Matrix2D::IDENTITY,
+                view,
+                &cov_buf,
+                cov_opaque,
+                255,
+                draw.blend_mode,
+                scratch,
+                tile_out,
+            );
+            scratch.put_u8_buf(cov_buf);
+            continue;
         }
-
+        let Some(lut) = dl.shadings.luts.get(draw.lut_idx as usize) else {
+            continue;
+        };
+        let func_entry = match draw.kind {
+            ShadingKind::FunctionBased { func_idx, .. } => dl.shading_funcs.get(func_idx as usize),
+            _ => None,
+        };
         let use_clip = ensure_clip_mask(dl, draw.clip_id, view, scratch);
-
-        match draw.kind {
-            ShadingKind::FunctionBased {
-                inv_matrix,
-                domain,
-                func_idx,
-                ..
-            } => {
-                let Some(entry) = dl.shading_funcs.get(func_idx as usize) else {
-                    continue;
-                };
-                if entry.funcs.is_empty() {
-                    continue;
-                }
-                let inv_zoom = 1.0 / view.zoom;
-                let tx_off = (view.tile_x as f32) * (TILE_SIZE as f32);
-                let ty_off = (view.tile_y as f32) * (TILE_SIZE as f32);
-                let mut comp_buf = [0.0f32; 16];
-                let mut ps_budget: usize = 4_000_000;
-                'rows: for py in iy0..iy1 {
-                    let uy =
-                        view.page_height - (py as f32 + 0.5 + ty_off) * inv_zoom + view.media_y0;
-                    let row_base = (py as usize) * TILE_SIZE;
-                    for px in ix0..ix1 {
-                        if ps_budget == 0 {
-                            break 'rows;
-                        }
-                        let dst_i = row_base + px as usize;
-                        let mask_a = if use_clip {
-                            u16::from(scratch.clip_mask[dst_i])
-                        } else {
-                            255u16
-                        };
-                        let eff_a = div255_u16(u16::from(draw.alpha) * mask_a);
-                        if eff_a == 0 {
-                            continue;
-                        }
-                        let ux = (px as f32 + 0.5 + tx_off) * inv_zoom + view.media_x0;
-                        let (u, v) = inv_matrix.transform_point(ux, uy);
-                        if u < domain[0] || u > domain[1] || v < domain[2] || v > domain[3] {
-                            continue;
-                        }
-                        let mut ncomp = 0usize;
-                        if entry.funcs.len() == 1 {
-                            ncomp = entry.funcs[0].eval_budgeted(
-                                &[u, v],
-                                &mut comp_buf,
-                                &mut ps_budget,
-                            );
-                        } else {
-                            for f in &entry.funcs {
-                                if ncomp >= comp_buf.len() || ps_budget == 0 {
-                                    break;
-                                }
-                                let mut tmp = [0.0f32; 4];
-                                let got = f.eval_budgeted(&[u, v], &mut tmp, &mut ps_budget);
-                                if got > 0 {
-                                    comp_buf[ncomp] = tmp[0];
-                                    ncomp += 1;
-                                }
-                            }
-                        }
-                        let Some([r, g, b]) = entry.cs.eval_to_rgb(&comp_buf[..ncomp]) else {
-                            continue;
-                        };
-                        if draw.blend_mode == BlendMode::Normal {
-                            tile_out[dst_i] = blend_pixel_u16(
-                                u16::from(r),
-                                u16::from(g),
-                                u16::from(b),
-                                eff_a,
-                                tile_out[dst_i],
-                            );
-                        } else {
-                            let mut dst1 = [tile_out[dst_i]];
-                            blend_coverage_mode(
-                                &mut dst1,
-                                &[eff_a as u8],
-                                rgba8(r, g, b, 255),
-                                draw.blend_mode,
-                            );
-                            tile_out[dst_i] = dst1[0];
-                        }
-                    }
-                }
-            }
-            ShadingKind::Axial {
-                x0,
-                y0,
-                x1,
-                y1,
-                extend0,
-                extend1,
-                ..
-            } => {
-                let Some(lut) = dl.shadings.luts.get(draw.lut_idx as usize) else {
-                    continue;
-                };
-                let tx0 = view.map_x(x0);
-                let ty0 = view.map_y(y0);
-                let tx1 = view.map_x(x1);
-                let ty1 = view.map_y(y1);
-                let dx = tx1 - tx0;
-                let dy = ty1 - ty0;
-                let len_sq = dx * dx + dy * dy;
-                if !len_sq.is_finite() || len_sq <= 1e-8 {
-                    continue;
-                }
-                let inv_len_sq = 1.0 / len_sq;
-                let dt = dx * inv_len_sq;
-
-                for py in iy0..iy1 {
-                    let y = py as f32 + 0.5;
-                    let base_y = (y - ty0) * dy * inv_len_sq;
-                    let t_start = ((ix0 as f32 + 0.5) - tx0) * dt + base_y;
-                    let mut xs = ix0;
-                    let mut xe = ix1;
-                    if !extend0 || !extend1 {
-                        if dt.abs() <= 1e-8 {
-                            if (!extend0 && t_start < 0.0) || (!extend1 && t_start > 1.0) {
-                                continue;
-                            }
-                        } else {
-                            let mut lo = f32::NEG_INFINITY;
-                            let mut hi = f32::INFINITY;
-                            let x_at_0 = tx0 - base_y / dt;
-                            let x_at_1 = x_at_0 + 1.0 / dt;
-                            if dt > 0.0 {
-                                if !extend0 {
-                                    lo = x_at_0;
-                                }
-                                if !extend1 {
-                                    hi = x_at_1;
-                                }
-                            } else {
-                                if !extend1 {
-                                    lo = x_at_1;
-                                }
-                                if !extend0 {
-                                    hi = x_at_0;
-                                }
-                            }
-                            xs = xs.max(lo.floor() as i32);
-                            xe = xe.min(hi.ceil() as i32);
-                            if xs >= xe {
-                                continue;
-                            }
-                        }
-                    }
-
-                    let span_len = (xe - xs) as usize;
-                    let t_xs = ((xs as f32 + 0.5) - tx0) * dt + base_y;
-                    simd_asm::eval_axial_shading_row(
-                        &mut scratch.img_row[..span_len],
-                        lut,
-                        t_xs,
-                        dt,
-                    );
-
-                    let row_base = (py as usize) * TILE_SIZE + (xs as usize);
-                    for k in 0..span_len {
-                        let px = scratch.img_row[k];
-                        let [r, g, b, _] = px.to_le_bytes();
-                        let mask_a = if use_clip {
-                            u16::from(scratch.clip_mask[row_base + k])
-                        } else {
-                            255u16
-                        };
-                        let eff_a = div255_u16(u16::from(draw.alpha) * mask_a);
-                        if eff_a == 0 {
-                            continue;
-                        }
-                        if draw.blend_mode == BlendMode::Normal {
-                            tile_out[row_base + k] = blend_pixel_u16(
-                                u16::from(r),
-                                u16::from(g),
-                                u16::from(b),
-                                eff_a,
-                                tile_out[row_base + k],
-                            );
-                        } else {
-                            let mut dst1 = [tile_out[row_base + k]];
-                            blend_coverage_mode(
-                                &mut dst1,
-                                &[eff_a as u8],
-                                rgba8(r, g, b, 255),
-                                draw.blend_mode,
-                            );
-                            tile_out[row_base + k] = dst1[0];
-                        }
-                    }
-                }
-            }
-            ShadingKind::Radial {
-                x0,
-                y0,
-                r0,
-                x1,
-                y1,
-                r1,
-                extend0,
-                extend1,
-                ..
-            } => {
-                let Some(lut) = dl.shadings.luts.get(draw.lut_idx as usize) else {
-                    continue;
-                };
-                let tx0 = view.map_x(x0);
-                let ty0 = view.map_y(y0);
-                let tx1 = view.map_x(x1);
-                let ty1 = view.map_y(y1);
-                let tr0 = r0 * view.zoom;
-                let tr1 = r1 * view.zoom;
-                let cdx = tx1 - tx0;
-                let cdy = ty1 - ty0;
-                let dr = tr1 - tr0;
-                let a_q = cdx * cdx + cdy * cdy - dr * dr;
-                let is_valid =
-                    |s: f32| tr0 + s * dr >= 0.0 && (s >= 0.0 || extend0) && (s <= 1.0 || extend1);
-
-                for py in iy0..iy1 {
-                    let y = py as f32 + 0.5;
-                    let py0 = y - ty0;
-                    let row_base = (py as usize) * TILE_SIZE;
-                    for px in ix0..ix1 {
-                        let x = px as f32 + 0.5;
-                        let px0 = x - tx0;
-                        let b_q = -2.0 * (px0 * cdx + py0 * cdy + tr0 * dr);
-                        let c_q = px0 * px0 + py0 * py0 - tr0 * tr0;
-
-                        let s_opt = if a_q.abs() <= 1e-6 {
-                            if b_q.abs() <= 1e-6 {
-                                None
-                            } else {
-                                let s = -c_q / b_q;
-                                if is_valid(s) { Some(s) } else { None }
-                            }
-                        } else {
-                            let disc = b_q * b_q - 4.0 * a_q * c_q;
-                            if disc < 0.0 {
-                                None
-                            } else {
-                                let sq = disc.sqrt();
-                                let inv_2a = 0.5 / a_q;
-                                let s1 = (-b_q - sq) * inv_2a;
-                                let s2 = (-b_q + sq) * inv_2a;
-                                let hi = s1.max(s2);
-                                let lo = s1.min(s2);
-                                if is_valid(hi) {
-                                    Some(hi)
-                                } else if is_valid(lo) {
-                                    Some(lo)
-                                } else {
-                                    None
-                                }
-                            }
-                        };
-
-                        let Some(s) = s_opt else {
-                            continue;
-                        };
-                        let idx = (s.clamp(0.0, 1.0) * 255.0).round_ties_even() as usize;
-                        let [r, g, b, _] = lut[idx.min(255)].to_le_bytes();
-                        let mask_a = if use_clip {
-                            u16::from(scratch.clip_mask[row_base + px as usize])
-                        } else {
-                            255u16
-                        };
-                        let eff_a = div255_u16(u16::from(draw.alpha) * mask_a);
-                        if eff_a == 0 {
-                            continue;
-                        }
-                        let dst_i = row_base + px as usize;
-                        if draw.blend_mode == BlendMode::Normal {
-                            tile_out[dst_i] = blend_pixel_u16(
-                                u16::from(r),
-                                u16::from(g),
-                                u16::from(b),
-                                eff_a,
-                                tile_out[dst_i],
-                            );
-                        } else {
-                            let mut dst1 = [tile_out[dst_i]];
-                            blend_coverage_mode(
-                                &mut dst1,
-                                &[eff_a as u8],
-                                rgba8(r, g, b, 255),
-                                draw.blend_mode,
-                            );
-                            tile_out[dst_i] = dst1[0];
-                        }
-                    }
-                }
-            }
+        let use_smask = ensure_soft_mask(
+            dl,
+            draw.smask_id,
+            view,
+            registry,
+            atlas,
+            images,
+            scratch,
+            pattern_depth,
+            smask_depth,
+        );
+        let mut cov_buf = scratch.take_u8_buf();
+        if !use_clip && !use_smask {
+            cov_buf.fill(255);
+        } else if use_clip && !use_smask {
+            cov_buf.copy_from_slice(&scratch.clip_mask[..]);
+        } else if !use_clip && use_smask {
+            cov_buf.copy_from_slice(&scratch.smask_buf[..]);
+        } else {
+            cov_buf.copy_from_slice(&scratch.clip_mask[..]);
+            simd_asm::apply_clip_mask(&mut cov_buf[..], &scratch.smask_buf[..]);
         }
+        eval_shading_draw_to_premul(
+            draw,
+            lut,
+            func_entry,
+            &dl.meshes,
+            Matrix2D::IDENTITY,
+            view,
+            &cov_buf,
+            255,
+            draw.blend_mode,
+            scratch,
+            tile_out,
+        );
+        scratch.put_u8_buf(cov_buf);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn render_image_batch(
     dl: &DisplayList,
     start: usize,
     end: usize,
     view: TileView,
+    registry: &FontRegistry,
+    atlas: &mut GlyphAtlas,
     images: &[DecodedImage<'_>],
     scratch: &mut RasterScratch,
     tile_out: &mut [u32; TILE_PIXELS],
+    pattern_depth: u8,
+    smask_depth: u8,
 ) {
     let tile_i = TILE_SIZE as i32;
     let end = end.min(dl.images.len());
@@ -2797,18 +6847,28 @@ fn render_image_batch(
 
     for i in start..end {
         let src_ref = dl.images.src_refs[i];
-        let Some(img) = images.iter().find(|im| im.obj_num == src_ref.obj_num) else {
-            continue;
-        };
-        if img.width == 0 || img.height == 0 {
+        let (img_w, img_h, img_pixels): (u32, u32, &[u32]) =
+            if src_ref.obj_num & INLINE_IMAGE_OBJ_FLAG != 0 {
+                let idx = (src_ref.obj_num & !INLINE_IMAGE_OBJ_FLAG) as usize;
+                let Some(im) = dl.inline_images.get(idx) else {
+                    continue;
+                };
+                (im.width, im.height, &im.pixels)
+            } else {
+                let Some(im) = images.iter().find(|im| im.obj_num == src_ref.obj_num) else {
+                    continue;
+                };
+                (im.width, im.height, im.pixels)
+            };
+        if img_w == 0 || img_h == 0 {
             continue;
         }
-        let w_usize = img.width as usize;
-        let h_usize = img.height as usize;
+        let w_usize = img_w as usize;
+        let h_usize = img_h as usize;
         let Some(expected_pixels) = w_usize.checked_mul(h_usize) else {
             continue;
         };
-        if img.pixels.len() < expected_pixels {
+        if img_pixels.len() < expected_pixels {
             continue;
         }
 
@@ -2840,6 +6900,7 @@ fn render_image_batch(
         }
 
         let clip_id = dl.images.clip_ids.get(i).copied().unwrap_or(0);
+        let smask_id = dl.images.smask_id(i);
         let blend_mode = dl
             .images
             .blend_modes
@@ -2847,10 +6908,21 @@ fn render_image_batch(
             .copied()
             .unwrap_or(BlendMode::Normal);
         let use_clip = ensure_clip_mask(dl, clip_id, view, scratch);
+        let use_smask = ensure_soft_mask(
+            dl,
+            smask_id,
+            view,
+            registry,
+            atlas,
+            images,
+            scratch,
+            pattern_depth,
+            smask_depth,
+        );
 
         let span_len = (ix1 - ix0) as usize;
-        let w_f = img.width as f32;
-        let h_f = img.height as f32;
+        let w_f = img_w as f32;
+        let h_f = img_h as f32;
         let inv_rw = 1.0 / rw;
         let inv_rh = 1.0 / rh;
 
@@ -2860,24 +6932,16 @@ fn render_image_batch(
             let src_row_start = sy * w_usize;
             let dst_base = (py as usize) * TILE_SIZE + (ix0 as usize);
 
-            if !use_clip && blend_mode == BlendMode::Normal {
+            if !use_clip
+                && !use_smask
+                && !scratch.active_is_knockout
+                && !scratch.active_is_non_isolated
+                && blend_mode == BlendMode::Normal
+            {
                 for (dx, px) in (ix0..ix1).enumerate() {
                     let u = ((px as f32 + 0.5 - rx0) * inv_rw).clamp(0.0, 1.0);
                     let sx = ((u * w_f) as usize).min(w_usize - 1);
-                    scratch.img_row[dx] = img.pixels[src_row_start + sx];
-                }
-                blend_rgba_src_over(
-                    &mut tile_out[dst_base..dst_base + span_len],
-                    &scratch.img_row[..span_len],
-                );
-            } else if blend_mode == BlendMode::Normal {
-                for (dx, px) in (ix0..ix1).enumerate() {
-                    let u = ((px as f32 + 0.5 - rx0) * inv_rw).clamp(0.0, 1.0);
-                    let sx = ((u * w_f) as usize).min(w_usize - 1);
-                    let [r, g, b, a] = img.pixels[src_row_start + sx].to_le_bytes();
-                    let m = u16::from(scratch.clip_mask[dst_base + dx]);
-                    let eff_a = div255_u16(u16::from(a) * m) as u8;
-                    scratch.img_row[dx] = rgba8(r, g, b, eff_a);
+                    scratch.img_row[dx] = img_pixels[src_row_start + sx];
                 }
                 blend_rgba_src_over(
                     &mut tile_out[dst_base..dst_base + span_len],
@@ -2887,25 +6951,36 @@ fn render_image_batch(
                 for (dx, px) in (ix0..ix1).enumerate() {
                     let u = ((px as f32 + 0.5 - rx0) * inv_rw).clamp(0.0, 1.0);
                     let sx = ((u * w_f) as usize).min(w_usize - 1);
-                    let [r, g, b, a] = img.pixels[src_row_start + sx].to_le_bytes();
-                    let eff_a = if use_clip {
-                        div255_u16(u16::from(a) * u16::from(scratch.clip_mask[dst_base + dx])) as u8
-                    } else {
-                        a
-                    };
-                    if eff_a == 0 {
-                        continue;
+                    let [r, g, b, a] = img_pixels[src_row_start + sx].to_le_bytes();
+                    let dst_i = dst_base + dx;
+                    let mut mask_f = 255u16;
+                    if use_clip {
+                        mask_f = div255_u16(mask_f * u16::from(scratch.clip_mask[dst_i]));
                     }
-                    let mut dst1 = [tile_out[dst_base + dx]];
-                    blend_coverage_mode(&mut dst1, &[eff_a], rgba8(r, g, b, 255), blend_mode);
-                    tile_out[dst_base + dx] = dst1[0];
+                    if use_smask {
+                        mask_f = div255_u16(mask_f * u16::from(scratch.smask_buf[dst_i]));
+                    }
+                    blend_single_pixel_into_active(
+                        tile_out,
+                        dst_i,
+                        r,
+                        g,
+                        b,
+                        a,
+                        mask_f as u8,
+                        blend_mode,
+                        scratch.active_knockout_init.as_deref(),
+                        scratch.active_group_alpha.as_deref_mut(),
+                        scratch.active_is_non_isolated,
+                        scratch.active_is_knockout,
+                    );
                 }
             }
         }
     }
 }
 
-/// Rasterizes `dl` within the `256x256` viewport `view` into `tile_out` (`RGBA8888`).
+/// Rasterizes `dl` within the `256x256` viewport `view` into `tile_out` (`RGBA8888`, opaque white bg).
 #[inline(never)]
 pub fn render_tile(
     dl: &DisplayList,
@@ -2919,7 +6994,7 @@ pub fn render_tile(
     render_tile_with_scratch(dl, view, registry, atlas, images, &mut scratch, tile_out);
 }
 
-/// Rasterizes `dl` into `tile_out` reusing caller-owned [`RasterScratch`] allocations.
+/// Rasterizes `dl` into `tile_out` (opaque white background) reusing caller-owned [`RasterScratch`].
 #[inline(never)]
 pub fn render_tile_with_scratch(
     dl: &DisplayList,
@@ -2930,10 +7005,19 @@ pub fn render_tile_with_scratch(
     scratch: &mut RasterScratch,
     tile_out: &mut [u32; TILE_PIXELS],
 ) {
-    tile_out.fill(COLOR_WHITE);
+    tile_out.fill(0);
     scratch.cached_clip_id = 0;
     scratch.cached_clip_active = false;
-    let mut pixel_budget = 0usize;
+    scratch.cached_smask_id = 0;
+    scratch.cached_smask_active = false;
+    scratch.active_is_non_isolated = false;
+    scratch.active_is_knockout = false;
+    if let Some(b) = scratch.active_knockout_init.take() {
+        scratch.put_u32_buf(b);
+    }
+    if let Some(b) = scratch.active_group_alpha.take() {
+        scratch.put_f32_buf(b);
+    }
 
     if !view.zoom.is_finite()
         || view.zoom <= 0.0
@@ -2941,11 +7025,42 @@ pub fn render_tile_with_scratch(
         || !view.media_x0.is_finite()
         || !view.media_y0.is_finite()
     {
+        simd_asm::composite_premul_over_white(tile_out);
         return;
     }
 
+    render_dl_into_premul_tile(dl, view, registry, atlas, images, scratch, tile_out, 0, 0);
+    simd_asm::composite_premul_over_white(tile_out);
+}
+
+/// Internal helper that renders `dl` into a transparent **premultiplied** RGBA8888 tile buffer
+/// (without compositing over white). Used for Transparency Groups, Soft Masks, and Tiling Patterns.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn render_dl_into_premul_tile(
+    dl: &DisplayList,
+    view: TileView,
+    registry: &FontRegistry,
+    atlas: &mut GlyphAtlas,
+    images: &[DecodedImage<'_>],
+    scratch: &mut RasterScratch,
+    tile_out: &mut [u32; TILE_PIXELS],
+    pattern_depth: u8,
+    smask_depth: u8,
+) {
+    let mut pixel_budget = 0usize;
+    let mut group_stack: Vec<GroupFrame> = Vec::new();
+    let prev_clip_id = scratch.cached_clip_id;
+    let prev_clip_active = scratch.cached_clip_active;
+    let prev_smask_id = scratch.cached_smask_id;
+    let prev_smask_active = scratch.cached_smask_active;
+    scratch.cached_clip_id = 0;
+    scratch.cached_clip_active = false;
+    scratch.cached_smask_id = 0;
+    scratch.cached_smask_active = false;
+
     for batch in &dl.batches {
-        if batch.count == 0 {
+        if batch.count == 0 && !matches!(batch.kind, DrawKind::BeginGroup | DrawKind::EndGroup) {
             continue;
         }
         let start = batch.start as usize;
@@ -2954,19 +7069,376 @@ pub fn render_tile_with_scratch(
         };
         match batch.kind {
             DrawKind::Path => {
-                render_path_batch(dl, start, end, view, &mut pixel_budget, scratch, tile_out);
+                render_path_batch(
+                    dl,
+                    start,
+                    end,
+                    view,
+                    registry,
+                    atlas,
+                    images,
+                    &mut pixel_budget,
+                    scratch,
+                    tile_out,
+                    pattern_depth,
+                    smask_depth,
+                );
             }
             DrawKind::GlyphRun => {
-                render_glyph_batch(dl, start..end, view, registry, atlas, scratch, tile_out);
+                render_glyph_batch(
+                    dl,
+                    start..end,
+                    view,
+                    registry,
+                    atlas,
+                    images,
+                    scratch,
+                    tile_out,
+                    pattern_depth,
+                    smask_depth,
+                );
             }
             DrawKind::Image => {
-                render_image_batch(dl, start, end, view, images, scratch, tile_out);
+                render_image_batch(
+                    dl,
+                    start,
+                    end,
+                    view,
+                    registry,
+                    atlas,
+                    images,
+                    scratch,
+                    tile_out,
+                    pattern_depth,
+                    smask_depth,
+                );
             }
             DrawKind::Shading => {
-                render_shading_batch(dl, start, end, view, scratch, tile_out);
+                render_shading_batch(
+                    dl,
+                    start,
+                    end,
+                    view,
+                    registry,
+                    atlas,
+                    images,
+                    scratch,
+                    tile_out,
+                    pattern_depth,
+                    smask_depth,
+                );
+            }
+            DrawKind::BeginGroup => {
+                if group_stack.len() >= MAX_GROUP_DEPTH {
+                    continue;
+                }
+                let Some(&spec) = dl.groups.get(start) else {
+                    continue;
+                };
+                let mut parent_buf = scratch.take_u32_buf();
+                parent_buf.copy_from_slice(&tile_out[..]);
+
+                let prev_knockout_init = scratch.active_knockout_init.take();
+                let prev_group_alpha = scratch.active_group_alpha.take();
+                let prev_is_non_isolated = scratch.active_is_non_isolated;
+                let prev_is_knockout = scratch.active_is_knockout;
+
+                // ISO 32000-1 §11.4.6: a non-isolated child group inside a knockout parent
+                // group starts with the parent's initial backdrop (`prev_knockout_init`), NOT
+                // the parent's accumulated `tile_out`.
+                let nested_in_knockout = !spec.isolated && prev_is_knockout;
+                let init_backdrop = if !spec.isolated {
+                    let mut ib = scratch.take_u32_buf();
+                    if nested_in_knockout && let Some(pki) = prev_knockout_init.as_deref() {
+                        ib.copy_from_slice(&pki[..]);
+                        tile_out.copy_from_slice(&pki[..]);
+                    } else {
+                        ib.copy_from_slice(&parent_buf[..]);
+                    }
+                    Some(ib)
+                } else {
+                    None
+                };
+
+                let group_alpha = if !spec.isolated || spec.knockout {
+                    let mut ga = scratch.take_f32_buf();
+                    ga.fill(0.0);
+                    Some(ga)
+                } else {
+                    None
+                };
+
+                if spec.isolated {
+                    tile_out.fill(0);
+                    if spec.knockout {
+                        let mut ki = scratch.take_u32_buf();
+                        ki.fill(0);
+                        scratch.active_knockout_init = Some(ki);
+                    } else {
+                        scratch.active_knockout_init = None;
+                    }
+                } else if spec.knockout {
+                    let mut ki = scratch.take_u32_buf();
+                    if let Some(ref ib) = init_backdrop {
+                        ki.copy_from_slice(&ib[..]);
+                    } else {
+                        ki.copy_from_slice(&parent_buf[..]);
+                    }
+                    scratch.active_knockout_init = Some(ki);
+                } else {
+                    scratch.active_knockout_init = None;
+                }
+                scratch.active_group_alpha = group_alpha;
+                scratch.active_is_non_isolated = !spec.isolated;
+                scratch.active_is_knockout = spec.knockout;
+
+                group_stack.push(GroupFrame {
+                    spec,
+                    parent_buf,
+                    init_backdrop,
+                    group_alpha: None,
+                    prev_knockout_init,
+                    prev_group_alpha,
+                    prev_is_non_isolated,
+                    prev_is_knockout,
+                    parent_is_knockout: prev_is_knockout,
+                });
+            }
+            DrawKind::EndGroup => {
+                let Some(mut frame) = group_stack.pop() else {
+                    continue;
+                };
+                frame.group_alpha = scratch.active_group_alpha.take();
+                if let Some(ki) = scratch.active_knockout_init.take() {
+                    scratch.put_u32_buf(ki);
+                }
+                scratch.active_knockout_init = frame.prev_knockout_init;
+                scratch.active_group_alpha = frame.prev_group_alpha;
+                scratch.active_is_non_isolated = frame.prev_is_non_isolated;
+                scratch.active_is_knockout = frame.prev_is_knockout;
+
+                let spec = frame.spec;
+
+                // Compute effective mask (clip_id * smask_id).
+                let use_clip = ensure_clip_mask(dl, spec.clip_id, view, scratch);
+                let use_smask = ensure_soft_mask(
+                    dl,
+                    spec.smask_id,
+                    view,
+                    registry,
+                    atlas,
+                    images,
+                    scratch,
+                    pattern_depth,
+                    smask_depth,
+                );
+                let mut eff_mask_owned = None;
+                if use_clip && use_smask {
+                    let mut m = scratch.take_u8_buf();
+                    m.copy_from_slice(&scratch.clip_mask[..]);
+                    simd_asm::apply_clip_mask(&mut m[..], &scratch.smask_buf[..]);
+                    eff_mask_owned = Some(m);
+                }
+
+                // ISO 32000-1 §11.4.6: non-isolated child group inside a knockout parent group.
+                if frame.parent_is_knockout
+                    && !spec.isolated
+                    && let Some(child_ga) = frame.group_alpha.as_deref()
+                {
+                    let mask_opt: Option<&[u8]> = if use_clip && use_smask {
+                        eff_mask_owned.as_deref().map(|b| &b[..])
+                    } else if use_clip {
+                        Some(&scratch.clip_mask[..])
+                    } else if use_smask {
+                        Some(&scratch.smask_buf[..])
+                    } else {
+                        None
+                    };
+                    if spec.alpha == 255 && spec.blend_mode == BlendMode::Normal {
+                        for i in 0..TILE_PIXELS {
+                            let a_c = child_ga[i];
+                            if a_c <= 1e-6 {
+                                continue;
+                            }
+                            let f_m = match mask_opt {
+                                Some(m) => f32::from(m[i]) / 255.0,
+                                None => 1.0,
+                            };
+                            if f_m <= 1e-6 {
+                                continue;
+                            }
+                            frame.parent_buf[i] =
+                                lerp_premul_pixel(frame.parent_buf[i], tile_out[i], f_m);
+                            if let Some(pga) = scratch.active_group_alpha.as_deref_mut() {
+                                pga[i] = ((1.0 - f_m) * pga[i] + f_m * a_c).clamp(0.0, 1.0);
+                            }
+                        }
+                    } else if let (Some(init_bd), Some(p_kinit)) = (
+                        frame.init_backdrop.as_deref(),
+                        scratch.active_knockout_init.as_deref(),
+                    ) {
+                        let ga_scale = f32::from(spec.alpha) / 255.0;
+                        for i in 0..TILE_PIXELS {
+                            let a_g = child_ga[i];
+                            let [pr_n, pg_n, pb_n, da_n] = tile_out[i].to_le_bytes();
+                            if a_g <= 1e-6 || da_n == 0 {
+                                continue;
+                            }
+                            let f_m = match mask_opt {
+                                Some(m) => f32::from(m[i]) / 255.0,
+                                None => 1.0,
+                            };
+                            if f_m <= 1e-6 {
+                                continue;
+                            }
+                            let [pr_0, pg_0, pb_0, da_0] = init_bd[i].to_le_bytes();
+                            let a_n = f32::from(da_n) / 255.0;
+                            let inv_an = 1.0 / a_n;
+                            let mut cg_r = f32::from(pr_n) / 255.0 * inv_an;
+                            let mut cg_g = f32::from(pg_n) / 255.0 * inv_an;
+                            let mut cg_b = f32::from(pb_n) / 255.0 * inv_an;
+                            if da_0 > 0 {
+                                let a_0 = f32::from(da_0) / 255.0;
+                                let factor = a_0 / a_g - a_0;
+                                let inv_a0 = 1.0 / a_0;
+                                let c0_r = f32::from(pr_0) / 255.0 * inv_a0;
+                                let c0_g = f32::from(pg_0) / 255.0 * inv_a0;
+                                let c0_b = f32::from(pb_0) / 255.0 * inv_a0;
+                                cg_r = (cg_r + (cg_r - c0_r) * factor).clamp(0.0, 1.0);
+                                cg_g = (cg_g + (cg_g - c0_g) * factor).clamp(0.0, 1.0);
+                                cg_b = (cg_b + (cg_b - c0_b) * factor).clamp(0.0, 1.0);
+                            }
+                            let eff_a = (a_g * ga_scale * f_m).clamp(0.0, 1.0);
+                            let p_new = blend_premul_pixel_pdf(
+                                p_kinit[i],
+                                [cg_r, cg_g, cg_b],
+                                eff_a,
+                                spec.blend_mode,
+                            );
+                            frame.parent_buf[i] =
+                                lerp_premul_pixel(frame.parent_buf[i], p_new, f_m);
+                            if let Some(pga) = scratch.active_group_alpha.as_deref_mut() {
+                                pga[i] = ((1.0 - f_m) * pga[i] + f_m * eff_a).clamp(0.0, 1.0);
+                            }
+                        }
+                    }
+                } else {
+                    // ISO 32000-1 §11.4.5: backdrop removal for non-isolated groups.
+                    if !spec.isolated
+                        && let (Some(init_bd), Some(ga)) =
+                            (frame.init_backdrop.as_deref(), frame.group_alpha.as_deref())
+                    {
+                        for i in 0..TILE_PIXELS {
+                            let a_g = ga[i];
+                            let [pr_n, pg_n, pb_n, da_n] = tile_out[i].to_le_bytes();
+                            if a_g <= 1e-6 || da_n == 0 {
+                                tile_out[i] = 0;
+                                continue;
+                            }
+                            let [pr_0, pg_0, pb_0, da_0] = init_bd[i].to_le_bytes();
+                            if da_0 == 0 {
+                                continue;
+                            }
+                            let a_n = f32::from(da_n) / 255.0;
+                            let a_0 = f32::from(da_0) / 255.0;
+                            let factor = a_0 / a_g - a_0;
+                            let inv_an = 1.0 / a_n;
+                            let inv_a0 = 1.0 / a_0;
+                            let cn_r = f32::from(pr_n) / 255.0 * inv_an;
+                            let cn_g = f32::from(pg_n) / 255.0 * inv_an;
+                            let cn_b = f32::from(pb_n) / 255.0 * inv_an;
+                            let c0_r = f32::from(pr_0) / 255.0 * inv_a0;
+                            let c0_g = f32::from(pg_0) / 255.0 * inv_a0;
+                            let c0_b = f32::from(pb_0) / 255.0 * inv_a0;
+                            let cg_r = (cn_r + (cn_r - c0_r) * factor).clamp(0.0, 1.0);
+                            let cg_g = (cn_g + (cn_g - c0_g) * factor).clamp(0.0, 1.0);
+                            let cg_b = (cn_b + (cn_b - c0_b) * factor).clamp(0.0, 1.0);
+                            let out_a = a_g.clamp(0.0, 1.0);
+                            tile_out[i] = rgba8(
+                                (cg_r * out_a * 255.0 + 0.5) as u8,
+                                (cg_g * out_a * 255.0 + 0.5) as u8,
+                                (cg_b * out_a * 255.0 + 0.5) as u8,
+                                (out_a * 255.0 + 0.5) as u8,
+                            );
+                        }
+                    }
+
+                    // Composite finished group buffer onto parent_buf.
+                    if use_clip && use_smask {
+                        let m = eff_mask_owned.as_deref().unwrap();
+                        composite_premul_buf_mode(
+                            &mut frame.parent_buf[..],
+                            &tile_out[..],
+                            spec.alpha,
+                            Some(m),
+                            spec.blend_mode,
+                        );
+                    } else if use_clip {
+                        composite_premul_buf_mode(
+                            &mut frame.parent_buf[..],
+                            &tile_out[..],
+                            spec.alpha,
+                            Some(&scratch.clip_mask[..]),
+                            spec.blend_mode,
+                        );
+                    } else if use_smask {
+                        composite_premul_buf_mode(
+                            &mut frame.parent_buf[..],
+                            &tile_out[..],
+                            spec.alpha,
+                            Some(&scratch.smask_buf[..]),
+                            spec.blend_mode,
+                        );
+                    } else {
+                        composite_premul_buf_mode(
+                            &mut frame.parent_buf[..],
+                            &tile_out[..],
+                            spec.alpha,
+                            None,
+                            spec.blend_mode,
+                        );
+                    }
+                }
+
+                tile_out.copy_from_slice(&frame.parent_buf[..]);
+                scratch.put_u32_buf(frame.parent_buf);
+                if let Some(m) = eff_mask_owned {
+                    scratch.put_u8_buf(m);
+                }
+                if let Some(ib) = frame.init_backdrop {
+                    scratch.put_u32_buf(ib);
+                }
+                if let Some(ga) = frame.group_alpha {
+                    scratch.put_f32_buf(ga);
+                }
             }
         }
     }
+
+    // Unwind any unclosed groups defensively.
+    while let Some(mut frame) = group_stack.pop() {
+        frame.group_alpha = scratch.active_group_alpha.take();
+        if let Some(ki) = scratch.active_knockout_init.take() {
+            scratch.put_u32_buf(ki);
+        }
+        scratch.active_knockout_init = frame.prev_knockout_init;
+        scratch.active_group_alpha = frame.prev_group_alpha;
+        scratch.active_is_non_isolated = frame.prev_is_non_isolated;
+        scratch.active_is_knockout = frame.prev_is_knockout;
+        tile_out.copy_from_slice(&frame.parent_buf[..]);
+        scratch.put_u32_buf(frame.parent_buf);
+        if let Some(ib) = frame.init_backdrop {
+            scratch.put_u32_buf(ib);
+        }
+        if let Some(ga) = frame.group_alpha {
+            scratch.put_f32_buf(ga);
+        }
+    }
+
+    scratch.cached_clip_id = prev_clip_id;
+    scratch.cached_clip_active = prev_clip_active;
+    scratch.cached_smask_id = prev_smask_id;
+    scratch.cached_smask_active = prev_smask_active;
 }
 
 // ---------------------------------------------------------------------------
@@ -2976,7 +7448,7 @@ pub fn render_tile_with_scratch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::display_list::{PathStyle, StreamSpan};
+    use crate::display_list::{COLOR_WHITE, InlineImageData, PathStyle, SoftMaskSpec, StreamSpan};
     use crate::font::FontFace;
     use crate::{Span, display_list::ImageColorSpace};
 
@@ -3597,6 +8069,7 @@ mod tests {
                 color,
                 BlendMode::Normal,
                 false,
+                false,
                 &mut scratch,
                 &mut general,
             );
@@ -3614,5 +8087,849 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn difference_over_transparent_paper_preserves_source_color() {
+        // fusion_papel: Difference over bare transparent paper (a_b == 0) must yield source color.
+        let mut dl = DisplayList::new();
+        let red = rgba8(255, 0, 0, 255);
+        add_rect(&mut dl, 10.0, 100.0, 50.0, 140.0);
+        dl.paths.push_style_full(
+            PathStyle {
+                verb_start: 0,
+                verb_count: 5,
+                coord_start: 0,
+                fill_color: red,
+                stroke_color: 0,
+                line_width: 1.0,
+                miter_limit: 4.0,
+                line_cap: 0,
+                line_join: 0,
+                paint_mode: PaintMode::Fill,
+                fill_rule: FillRule::NonZero,
+                clip_id: 0,
+            },
+            BlendMode::Difference,
+            crate::display_list::DashSpec::default(),
+            [10.0, 100.0, 50.0, 140.0],
+            0,
+            0,
+            0,
+        );
+        dl.push_batch(DrawKind::Path, 0, 1);
+
+        let reg = FontRegistry::new();
+        let mut atlas = GlyphAtlas::new(64, 64);
+        let mut tile = [0u32; TILE_PIXELS];
+        render_tile(&dl, default_view(), &reg, &mut atlas, &[], &mut tile);
+
+        // PDF y=120 -> top-down y=136
+        assert_eq!(tile[136 * TILE_SIZE + 30], red);
+        assert_eq!(tile[10 * TILE_SIZE + 10], COLOR_WHITE);
+    }
+
+    #[test]
+    fn non_separable_blend_modes_hue_sat_color_lum() {
+        let cb = [0.2f32, 0.4, 0.8];
+        let cs = [0.9f32, 0.2, 0.1];
+        let lum_out = blend_rgb_pdf(cb, cs, BlendMode::Luminosity);
+        assert!((blend_lum(lum_out) - blend_lum(cs)).abs() < 0.02);
+        let col_out = blend_rgb_pdf(cb, cs, BlendMode::Color);
+        assert!((blend_lum(col_out) - blend_lum(cb)).abs() < 0.02);
+        let hue_out = blend_rgb_pdf(cb, cs, BlendMode::Hue);
+        assert!((blend_lum(hue_out) - blend_lum(cb)).abs() < 0.02);
+        let sat_out = blend_rgb_pdf(cb, cs, BlendMode::Saturation);
+        assert!((blend_lum(sat_out) - blend_lum(cb)).abs() < 0.02);
+        assert!(sat_out.iter().all(|&v| (0.0..=1.0).contains(&v)));
+    }
+
+    #[test]
+    fn knockout_group_transparent_child_knocks_out_backdrop() {
+        // knockout_transparente: isolated knockout group with opaque red rect,
+        // then transparent (ca=0) rect overlapping right half -> right half knocked out to white!
+        let mut dl = DisplayList::new();
+        dl.groups.push(GroupSpec {
+            isolated: true,
+            knockout: true,
+            is_cmyk: false,
+            alpha: 255,
+            blend_mode: BlendMode::Normal,
+            clip_id: 0,
+            smask_id: 0,
+            bbox: None,
+        });
+        dl.push_batch(DrawKind::BeginGroup, 0, 1);
+
+        let red = rgba8(255, 0, 0, 255);
+        add_rect(&mut dl, 20.0, 100.0, 100.0, 180.0);
+        dl.paths.push_style_full(
+            PathStyle {
+                verb_start: 0,
+                verb_count: 5,
+                coord_start: 0,
+                fill_color: red,
+                stroke_color: 0,
+                line_width: 1.0,
+                miter_limit: 4.0,
+                line_cap: 0,
+                line_join: 0,
+                paint_mode: PaintMode::Fill,
+                fill_rule: FillRule::NonZero,
+                clip_id: 0,
+            },
+            BlendMode::Normal,
+            crate::display_list::DashSpec::default(),
+            [20.0, 100.0, 100.0, 180.0],
+            0,
+            0,
+            0,
+        );
+        dl.push_batch(DrawKind::Path, 0, 1);
+
+        let trans = rgba8(0, 0, 255, 0);
+        add_rect(&mut dl, 60.0, 100.0, 120.0, 180.0);
+        dl.paths.push_style_full(
+            PathStyle {
+                verb_start: 5,
+                verb_count: 5,
+                coord_start: 8,
+                fill_color: trans,
+                stroke_color: 0,
+                line_width: 1.0,
+                miter_limit: 4.0,
+                line_cap: 0,
+                line_join: 0,
+                paint_mode: PaintMode::Fill,
+                fill_rule: FillRule::NonZero,
+                clip_id: 0,
+            },
+            BlendMode::Normal,
+            crate::display_list::DashSpec::default(),
+            [60.0, 100.0, 120.0, 180.0],
+            0,
+            0,
+            0,
+        );
+        dl.push_batch(DrawKind::Path, 1, 1);
+        dl.push_batch(DrawKind::EndGroup, 0, 1);
+
+        let reg = FontRegistry::new();
+        let mut atlas = GlyphAtlas::new(64, 64);
+        let mut tile = [0u32; TILE_PIXELS];
+        render_tile(&dl, default_view(), &reg, &mut atlas, &[], &mut tile);
+
+        // PDF y=140 -> top-down y=116
+        assert_eq!(tile[116 * TILE_SIZE + 40], red);
+        assert_eq!(tile[116 * TILE_SIZE + 80], COLOR_WHITE);
+    }
+
+    #[test]
+    fn soft_mask_luminosity_and_alpha_modulate_fill() {
+        let mut mask_dl = DisplayList::new();
+        add_rect(&mut mask_dl, 0.0, 0.0, 128.0, 256.0);
+        mask_dl.paths.styles.push(PathStyle {
+            verb_start: 0,
+            verb_count: 5,
+            coord_start: 0,
+            fill_color: COLOR_WHITE,
+            stroke_color: 0,
+            line_width: 1.0,
+            miter_limit: 4.0,
+            line_cap: 0,
+            line_join: 0,
+            paint_mode: PaintMode::Fill,
+            fill_rule: FillRule::NonZero,
+            clip_id: 0,
+        });
+        mask_dl.push_batch(DrawKind::Path, 0, 1);
+
+        let mut dl = DisplayList::new();
+        dl.soft_masks.push(SoftMaskSpec {
+            luminosity: true,
+            is_cmyk: false,
+            backdrop: [0.0, 0.0, 0.0],
+            transfer_fn: None,
+            group_dl: Box::new(mask_dl),
+            bbox: None,
+        });
+
+        let blue = rgba8(0, 0, 255, 255);
+        add_rect(&mut dl, 0.0, 0.0, 256.0, 256.0);
+        dl.paths.push_style_full(
+            PathStyle {
+                verb_start: 0,
+                verb_count: 5,
+                coord_start: 0,
+                fill_color: blue,
+                stroke_color: 0,
+                line_width: 1.0,
+                miter_limit: 4.0,
+                line_cap: 0,
+                line_join: 0,
+                paint_mode: PaintMode::Fill,
+                fill_rule: FillRule::NonZero,
+                clip_id: 0,
+            },
+            BlendMode::Normal,
+            crate::display_list::DashSpec::default(),
+            [0.0, 0.0, 256.0, 256.0],
+            0,
+            0,
+            1,
+        );
+        dl.push_batch(DrawKind::Path, 0, 1);
+
+        let reg = FontRegistry::new();
+        let mut atlas = GlyphAtlas::new(64, 64);
+        let mut tile = [0u32; TILE_PIXELS];
+        render_tile(&dl, default_view(), &reg, &mut atlas, &[], &mut tile);
+
+        assert_eq!(tile[128 * TILE_SIZE + 50], blue);
+        assert_eq!(tile[128 * TILE_SIZE + 200], COLOR_WHITE);
+    }
+
+    #[test]
+    fn opposite_winding_subpixel_strips_do_not_cancel() {
+        // Two thin opposite-winding strips inside the same pixel column (x=10) must NOT cancel!
+        let mut scratch = RasterScratch::new();
+        let edges = [
+            // Strip 1 (CW): [10.0, 10.3] x [10, 20]
+            [10.0, 10.0, 10.0, 20.0],
+            [10.3, 20.0, 10.3, 10.0],
+            // Strip 2 (CCW): [10.6, 10.9] x [10, 20]
+            [10.6, 20.0, 10.6, 10.0],
+            [10.9, 10.0, 10.9, 20.0],
+        ];
+        let mut tile = [0u32; TILE_PIXELS];
+        rasterize_edges_to_tile(
+            &edges,
+            FillRule::NonZero,
+            rgba8(0, 0, 0, 255),
+            BlendMode::Normal,
+            false,
+            false,
+            &mut scratch,
+            &mut tile,
+        );
+        let a = tile[15 * TILE_SIZE + 10].to_le_bytes()[3];
+        // Combined coverage should be ~0.6 * 255 = 153 (definitely > 120, not 0).
+        assert!((120..=185).contains(&a), "expected ~153 coverage, got {a}");
+    }
+
+    #[test]
+    fn subpixel_tiny_rect_retains_nonzero_coverage() {
+        // tinta_diminuta: 0.126 x 0.126 px rect must accumulate non-zero coverage.
+        let mut tile = [0u32; TILE_PIXELS];
+        fill_axis_aligned_rect(10.2, 10.2, 10.326, 10.326, rgba8(0, 0, 0, 255), &mut tile);
+        let a = tile[10 * TILE_SIZE + 10].to_le_bytes()[3];
+        assert!(a > 0 && a <= 10, "expected small non-zero alpha, got {a}");
+    }
+
+    #[test]
+    fn analytic_dash_skip_preserves_phase_across_offscreen_segment() {
+        // Long horizontal line from x = -10000 to x = 200 with dash [20, 20], phase = 0.
+        // At x = 0, traveled = 10000 = 250 * 40 -> exact start of an ON dash [0, 20].
+        let segs = [[-10_000.0, 50.0, 200.0, 50.0]];
+        let subpaths = [(0, 1, false)];
+        let mut pat = Vec::new();
+        let mut out_segs = Vec::new();
+        let mut out_sps = Vec::new();
+        let duty = apply_dash_pattern(
+            &segs,
+            &subpaths,
+            &[20.0, 20.0],
+            0.0,
+            1.0,
+            2.0,
+            &mut pat,
+            &mut out_segs,
+            &mut out_sps,
+        );
+        assert_eq!(duty, 1.0);
+        assert!(!out_segs.is_empty());
+        assert!((out_segs[0][0] - 0.0).abs() < 0.05);
+        assert!((out_segs[0][2] - 20.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn tiling_pattern_uncolored_and_inline_image() {
+        let mut cell_dl = DisplayList::new();
+        add_rect(&mut cell_dl, 0.0, 0.0, 10.0, 10.0);
+        cell_dl.paths.styles.push(PathStyle {
+            verb_start: 0,
+            verb_count: 5,
+            coord_start: 0,
+            fill_color: rgba8(0, 0, 0, 255),
+            stroke_color: 0,
+            line_width: 1.0,
+            miter_limit: 4.0,
+            line_cap: 0,
+            line_join: 0,
+            paint_mode: PaintMode::Fill,
+            fill_rule: FillRule::NonZero,
+            clip_id: 0,
+        });
+        cell_dl.push_batch(DrawKind::Path, 0, 1);
+
+        let mut dl = DisplayList::new();
+        dl.patterns.push(CompiledPattern::Tiling {
+            bbox: [0.0, 0.0, 20.0, 20.0],
+            x_step: 20.0,
+            y_step: 20.0,
+            matrix: Matrix2D::IDENTITY,
+            paint_type: 2, // uncolored: tinted by base_color
+            tiling_type: 1,
+            cell_dl: Box::new(cell_dl),
+        });
+        let green = rgba8(0, 200, 0, 255);
+        add_rect(&mut dl, 0.0, 0.0, 80.0, 80.0);
+        dl.paths.push_style_full(
+            PathStyle {
+                verb_start: 0,
+                verb_count: 5,
+                coord_start: 0,
+                fill_color: green,
+                stroke_color: 0,
+                line_width: 1.0,
+                miter_limit: 4.0,
+                line_cap: 0,
+                line_join: 0,
+                paint_mode: PaintMode::Fill,
+                fill_rule: FillRule::NonZero,
+                clip_id: 0,
+            },
+            BlendMode::Normal,
+            crate::display_list::DashSpec::default(),
+            [0.0, 0.0, 80.0, 80.0],
+            1,
+            0,
+            0,
+        );
+        dl.push_batch(DrawKind::Path, 0, 1);
+
+        // Also push an inline image at [100, 100, 120, 120]
+        let red = rgba8(255, 0, 0, 255);
+        dl.inline_images.push(InlineImageData {
+            width: 1,
+            height: 1,
+            pixels: vec![red],
+        });
+        dl.images.push(
+            [100.0, 100.0, 120.0, 120.0],
+            StreamSpan {
+                obj_num: INLINE_IMAGE_OBJ_FLAG,
+                span: Span::new(0, 0),
+                width: 1,
+                height: 1,
+                bits_per_component: 8,
+                color_space: ImageColorSpace::DeviceRgb,
+            },
+            [20.0, 0.0, 0.0, 20.0, 100.0, 100.0],
+        );
+        dl.push_batch(DrawKind::Image, 0, 1);
+
+        let reg = FontRegistry::new();
+        let mut atlas = GlyphAtlas::new(64, 64);
+        let mut tile = [0u32; TILE_PIXELS];
+        render_tile(&dl, default_view(), &reg, &mut atlas, &[], &mut tile);
+
+        // Inline image at top-down y=146, x=110
+        assert_eq!(tile[146 * TILE_SIZE + 110], red);
+        // Pattern tinted green inside cell vs white gap
+        let mut saw_green = false;
+        let mut saw_white = false;
+        for y in 180..250 {
+            for x in 4..76 {
+                let px = tile[y * TILE_SIZE + x];
+                if px == green {
+                    saw_green = true;
+                } else if px == COLOR_WHITE {
+                    saw_white = true;
+                }
+            }
+        }
+        assert!(
+            saw_green && saw_white,
+            "expected green cells and white gaps"
+        );
+    }
+
+    #[test]
+    fn mesh_adjacent_triangles_watertight_no_holes() {
+        use crate::display_list::{MeshDraw, MeshTri};
+
+        let red = rgba8(255, 0, 0, 255);
+        let blue = rgba8(0, 0, 255, 255);
+        let mut meshes = MeshSoA::new();
+        meshes.tris.push(MeshTri {
+            x: [10.0, 50.0, 50.0],
+            y: [10.0, 10.0, 50.0],
+            c: [red, red, red],
+        });
+        meshes.tris.push(MeshTri {
+            x: [10.0, 50.0, 10.0],
+            y: [10.0, 50.0, 50.0],
+            c: [blue, blue, blue],
+        });
+        let mesh_idx = meshes.push_draw(MeshDraw {
+            tri_start: 0,
+            tri_count: 2,
+            lut_idx: 0,
+            use_lut: false,
+            clip_id: 0,
+            smask_id: 0,
+            blend_mode: BlendMode::Normal,
+            alpha: 1.0,
+            bbox: [10.0, 10.0, 50.0, 50.0],
+            background: None,
+            mesh_bbox: Some([10.0, 10.0, 50.0, 50.0]),
+        });
+
+        let mut tile_vec = vec![0u32; TILE_PIXELS];
+        let tile: &mut [u32; TILE_PIXELS] = (&mut tile_vec[..])
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        let cov = [255u8; TILE_PIXELS];
+        let mut scratch = RasterScratch::new();
+        render_mesh_draw(
+            &meshes,
+            mesh_idx,
+            Matrix2D::IDENTITY,
+            default_view(),
+            &cov,
+            true,
+            255,
+            BlendMode::Normal,
+            &mut scratch,
+            tile,
+        );
+
+        let mut saw_red = false;
+        let mut saw_blue = false;
+        // PDF y in [10, 50] maps to top-down y in [206, 246] under default_view().
+        for py in 207..245 {
+            for px in 11..49 {
+                let p = tile[py * TILE_SIZE + px];
+                assert_eq!(
+                    p.to_le_bytes()[3],
+                    255,
+                    "hole detected at pixel ({px}, {py}): {p:#010x}"
+                );
+                if p == red {
+                    saw_red = true;
+                } else if p == blue {
+                    saw_blue = true;
+                }
+            }
+        }
+        assert!(saw_red && saw_blue, "expected both triangle colors");
+    }
+
+    #[test]
+    fn mesh_lut_mode_interpolates_t_before_lut_lookup() {
+        use crate::display_list::{MeshDraw, MeshTri};
+
+        let red = rgba8(255, 0, 0, 255);
+        let green = rgba8(0, 255, 0, 255);
+        let blue = rgba8(0, 0, 255, 255);
+        let mut lut = [0u32; 256];
+        for (i, slot) in lut.iter_mut().enumerate() {
+            *slot = if i < 120 {
+                red
+            } else if i <= 135 {
+                green
+            } else {
+                blue
+            };
+        }
+
+        let t0 = 0i32 as u32;
+        let t1 = (255i32 << 16) as u32;
+        let mut meshes = MeshSoA::new();
+        meshes.luts.push(lut);
+        meshes.tris.push(MeshTri {
+            x: [10.0, 50.0, 50.0],
+            y: [10.0, 10.0, 50.0],
+            c: [t0, t1, t1],
+        });
+        meshes.tris.push(MeshTri {
+            x: [10.0, 50.0, 10.0],
+            y: [10.0, 50.0, 50.0],
+            c: [t0, t1, t0],
+        });
+        let mesh_idx = meshes.push_draw(MeshDraw {
+            tri_start: 0,
+            tri_count: 2,
+            lut_idx: 0,
+            use_lut: true,
+            clip_id: 0,
+            smask_id: 0,
+            blend_mode: BlendMode::Normal,
+            alpha: 1.0,
+            bbox: [10.0, 10.0, 50.0, 50.0],
+            background: None,
+            mesh_bbox: Some([10.0, 10.0, 50.0, 50.0]),
+        });
+
+        let mut tile_vec = vec![0u32; TILE_PIXELS];
+        let tile: &mut [u32; TILE_PIXELS] = (&mut tile_vec[..])
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        let cov = [255u8; TILE_PIXELS];
+        let mut scratch = RasterScratch::new();
+        render_mesh_draw(
+            &meshes,
+            mesh_idx,
+            Matrix2D::IDENTITY,
+            default_view(),
+            &cov,
+            true,
+            255,
+            BlendMode::Normal,
+            &mut scratch,
+            tile,
+        );
+
+        // Center pixel corresponds to PDF (30.0, 30.0) -> top-down (30, 226), t ~ 127.5 << 16.
+        let center_px = tile[226 * TILE_SIZE + 30];
+        assert_eq!(
+            center_px, green,
+            "expected green from interpolated t lookup, got {center_px:#010x}"
+        );
+    }
+
+    #[test]
+    fn fill_stroke_knockout_hides_fill_under_semitransparent_stroke() {
+        let mut dl = DisplayList::new();
+        add_rect(&mut dl, 20.0, 20.0, 60.0, 60.0);
+        // Opaque red fill + 50% blue stroke on white background.
+        // Under ISO 32000-1 §11.7.4.4 knockout FillStroke, the stroke knocks out the fill
+        // beneath it so the stroke pixel blends blue over white (NOT blue over red).
+        dl.paths.styles.push(PathStyle {
+            verb_start: 0,
+            verb_count: 5,
+            coord_start: 0,
+            fill_color: rgba8(255, 0, 0, 255),
+            stroke_color: rgba8(0, 0, 255, 128),
+            line_width: 8.0,
+            miter_limit: 4.0,
+            line_cap: 0,
+            line_join: 0,
+            paint_mode: PaintMode::FillStroke,
+            fill_rule: FillRule::NonZero,
+            clip_id: 0,
+        });
+        dl.push_batch(DrawKind::Path, 0, 1);
+
+        let reg = FontRegistry::new();
+        let mut atlas = GlyphAtlas::new(64, 64);
+        let mut tile = [0u32; TILE_PIXELS];
+        render_tile(&dl, default_view(), &reg, &mut atlas, &[], &mut tile);
+
+        // Interior pixel (40, 40) -> PDF y=40 -> top-down y=216: solid red.
+        assert_eq!(tile[216 * TILE_SIZE + 40], rgba8(255, 0, 0, 255));
+        // Stroke edge pixel (20, 40) -> top-down y=216, x=20: blue over white => g ~ 127, r ~ 127.
+        let [r, g, b, a] = tile[216 * TILE_SIZE + 20].to_le_bytes();
+        assert_eq!(a, 255);
+        assert!(
+            g > 100,
+            "stroke knocked out red fill; expected white-tinted g, got {g}"
+        );
+        assert!(
+            (r as i32 - g as i32).abs() <= 4,
+            "expected r≈g on white backdrop, got r={r} g={g}"
+        );
+        assert!(b > 200, "expected strong blue channel, got {b}");
+    }
+
+    #[test]
+    fn fill_stroke_subpixel_dash_knockout_averages_fill_and_blended_stroke() {
+        let mut dl = DisplayList::new();
+        add_rect(&mut dl, 20.0, 20.0, 60.0, 60.0);
+        dl.paths.push_style_full(
+            PathStyle {
+                verb_start: 0,
+                verb_count: 5,
+                coord_start: 0,
+                fill_color: rgba8(255, 0, 0, 255),
+                stroke_color: rgba8(0, 0, 255, 255),
+                line_width: 8.0,
+                miter_limit: 4.0,
+                line_cap: 0,
+                line_join: 0,
+                paint_mode: PaintMode::FillStroke,
+                fill_rule: FillRule::NonZero,
+                clip_id: 0,
+            },
+            BlendMode::Normal,
+            crate::display_list::DashSpec {
+                offset: 0,
+                len: 2,
+                phase: 0.0,
+            },
+            [16.0, 16.0, 64.0, 64.0],
+            0,
+            0,
+            0,
+        );
+        dl.paths.dash_values.extend_from_slice(&[0.05, 0.05]);
+        dl.push_batch(DrawKind::Path, 0, 1);
+
+        let reg = FontRegistry::new();
+        let mut atlas = GlyphAtlas::new(64, 64);
+        let mut tile = [0u32; TILE_PIXELS];
+        render_tile(&dl, default_view(), &reg, &mut atlas, &[], &mut tile);
+
+        // Stroke pixel (20, 40) -> top-down y=216, x=20: ~50% dash duty mixes blue stroke & red fill.
+        let [r, _g, b, a] = tile[216 * TILE_SIZE + 20].to_le_bytes();
+        assert_eq!(a, 255);
+        assert!(
+            r > 90 && r < 165,
+            "expected ~128 red from 50% dash knockout, got {r}"
+        );
+        assert!(
+            b > 90 && b < 165,
+            "expected ~128 blue from 50% dash knockout, got {b}"
+        );
+    }
+
+    #[test]
+    fn tinta_diminuta_micro_rect_grid_reaches_solid_color() {
+        let mut dl = DisplayList::new();
+        // 10x10 grid of 0.1x0.1 rects tiling pixel (10, 10) -> total coverage = 1.0.
+        let black = rgba8(0, 0, 0, 255);
+        let mut v_start = 0u32;
+        let mut c_start = 0u32;
+        for gy in 0..10 {
+            for gx in 0..10 {
+                let x0 = 10.0 + gx as f32 * 0.1;
+                let y0 = 10.0 + gy as f32 * 0.1;
+                add_rect(&mut dl, x0, y0, x0 + 0.1, y0 + 0.1);
+                dl.paths.styles.push(PathStyle {
+                    verb_start: v_start,
+                    verb_count: 5,
+                    coord_start: c_start,
+                    fill_color: black,
+                    stroke_color: 0,
+                    line_width: 1.0,
+                    miter_limit: 4.0,
+                    line_cap: 0,
+                    line_join: 0,
+                    paint_mode: PaintMode::Fill,
+                    fill_rule: FillRule::NonZero,
+                    clip_id: 0,
+                });
+                v_start += 5;
+                c_start += 8;
+            }
+        }
+        dl.push_batch(DrawKind::Path, 0, 100);
+
+        let reg = FontRegistry::new();
+        let mut atlas = GlyphAtlas::new(64, 64);
+        let mut tile = [0u32; TILE_PIXELS];
+        render_tile(&dl, default_view(), &reg, &mut atlas, &[], &mut tile);
+
+        // PDF y in [10, 11] maps to top-down y=245 under default_view().
+        assert_eq!(tile[245 * TILE_SIZE + 10], black);
+    }
+
+    #[test]
+    fn stroked_rect_grid_fast_path_fills_solid_without_truncation() {
+        let mut dl = DisplayList::new();
+        let black = rgba8(0, 0, 0, 255);
+        let mut v_count = 0u32;
+        // 18x18 = 324 (>256) closed 4-segment axis-aligned rects packed tightly at 1px spacing.
+        for gy in 0..18 {
+            for gx in 0..18 {
+                let x0 = 10.0 + gx as f32;
+                let y0 = 10.0 + gy as f32;
+                add_rect(&mut dl, x0, y0, x0 + 1.0, y0 + 1.0);
+                v_count += 5;
+            }
+        }
+        dl.paths.styles.push(PathStyle {
+            verb_start: 0,
+            verb_count: v_count,
+            coord_start: 0,
+            fill_color: 0,
+            stroke_color: black,
+            line_width: 1.0,
+            miter_limit: 4.0,
+            line_cap: 0,
+            line_join: 0,
+            paint_mode: PaintMode::Stroke,
+            fill_rule: FillRule::NonZero,
+            clip_id: 0,
+        });
+        dl.push_batch(DrawKind::Path, 0, 1);
+
+        let reg = FontRegistry::new();
+        let mut atlas = GlyphAtlas::new(64, 64);
+        let mut tile = [0u32; TILE_PIXELS];
+        render_tile(&dl, default_view(), &reg, &mut atlas, &[], &mut tile);
+
+        // Interior of the 18x18 grid: PDF (18, 18) -> top-down (18, 237).
+        assert_eq!(tile[237 * TILE_SIZE + 18], black);
+    }
+
+    #[test]
+    fn tight_scanline_span_matches_full_row_diagonal_and_clipped_polygon() {
+        let black = rgba8(0, 0, 0, 255);
+        let mut scratch = RasterScratch::new();
+
+        // 1. Thin diagonal stroked segment missing the tile -> all-zero pixels.
+        let mut tile_miss = [0u32; TILE_PIXELS];
+        let mut edges = Vec::new();
+        expand_stroke_subpaths(
+            &[[-100.0, 20.0, 20.0, -100.0]],
+            &[(0, 1, false)],
+            0.5,
+            0,
+            0,
+            4.0,
+            &mut edges,
+        );
+        rasterize_edges_to_tile(
+            &edges,
+            FillRule::NonZero,
+            black,
+            BlendMode::Normal,
+            false,
+            false,
+            &mut scratch,
+            &mut tile_miss,
+        );
+        assert!(tile_miss.iter().all(|&p| p == 0));
+
+        // 2. Thin diagonal stroked segment crossing the tile -> non-zero along diagonal, zero elsewhere.
+        let mut tile_diag = [0u32; TILE_PIXELS];
+        expand_stroke_subpaths(
+            &[[-50.0, -50.0, 300.0, 300.0]],
+            &[(0, 1, false)],
+            0.75,
+            0,
+            0,
+            4.0,
+            &mut edges,
+        );
+        rasterize_edges_to_tile(
+            &edges,
+            FillRule::NonZero,
+            black,
+            BlendMode::Normal,
+            false,
+            false,
+            &mut scratch,
+            &mut tile_diag,
+        );
+        assert!(tile_diag[128 * TILE_SIZE + 128] != 0);
+        assert_eq!(tile_diag[10 * TILE_SIZE + 240], 0);
+        assert_eq!(tile_diag[240 * TILE_SIZE + 10], 0);
+
+        // 3. Polygon spanning x < 0 to x > TILE_SIZE fills interior completely (alpha == 255).
+        let mut tile_poly = [0u32; TILE_PIXELS];
+        let poly = [
+            [-50.0, 20.0, 320.0, 20.0],
+            [320.0, 20.0, 320.0, 80.0],
+            [320.0, 80.0, -50.0, 80.0],
+            [-50.0, 80.0, -50.0, 20.0],
+        ];
+        rasterize_edges_to_tile(
+            &poly,
+            FillRule::NonZero,
+            black,
+            BlendMode::Normal,
+            false,
+            false,
+            &mut scratch,
+            &mut tile_poly,
+        );
+        for y in 20..80 {
+            for x in 0..TILE_SIZE {
+                assert_eq!(tile_poly[y * TILE_SIZE + x] >> 24, 255);
+            }
+        }
+        assert_eq!(tile_poly[10 * TILE_SIZE + 128], 0);
+        assert_eq!(tile_poly[100 * TILE_SIZE + 128], 0);
+
+        // 4. Dirty-only zeroing invariant: scratch buffers are all zero after rendering.
+        assert!(scratch.area.iter().all(|&v| v == 0.0));
+        assert!(scratch.cover.iter().all(|&v| v == 0.0));
+        assert!(scratch.cross_count.iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn single_segment_stroke_fast_matches_edge_rasterizer() {
+        let mut scratch = RasterScratch::new();
+        let angle = core::f32::consts::FRAC_PI_3; // 60 degrees
+        let len = 100.0f32;
+        let x0 = 40.0f32;
+        let y0 = 40.0f32;
+        let seg = [x0, y0, x0 + angle.cos() * len, y0 + angle.sin() * len];
+        let half_w = 2.5f32;
+        let color = 0xFF00_0000u32;
+
+        let mut tile_fast = [0u32; TILE_PIXELS];
+        render_single_segment_stroke_fast(
+            seg,
+            half_w,
+            0,
+            color,
+            BlendMode::Normal,
+            false,
+            false,
+            &mut scratch,
+            &mut tile_fast,
+        );
+
+        let mut edges = Vec::new();
+        expand_stroke_subpaths(&[seg], &[(0, 1, false)], half_w, 0, 0, 10.0, &mut edges);
+        let mut tile_ref = [0u32; TILE_PIXELS];
+        rasterize_edges_to_tile(
+            &edges,
+            FillRule::NonZero,
+            color,
+            BlendMode::Normal,
+            false,
+            false,
+            &mut scratch,
+            &mut tile_ref,
+        );
+
+        let mut max_diff = 0i32;
+        let mut sum_diff = 0u64;
+        for i in 0..TILE_PIXELS {
+            let a_fast = (tile_fast[i] >> 24) as i32;
+            let a_ref = (tile_ref[i] >> 24) as i32;
+            let diff = (a_fast - a_ref).abs();
+            if diff > max_diff {
+                max_diff = diff;
+            }
+            sum_diff += diff as u64;
+            // Strictly interior pixels (all 4-neighbors also opaque) must be identical.
+            let x = i % TILE_SIZE;
+            let y = i / TILE_SIZE;
+            if a_ref == 255
+                && x > 0
+                && x + 1 < TILE_SIZE
+                && y > 0
+                && y + 1 < TILE_SIZE
+                && (tile_ref[i - 1] >> 24) == 255
+                && (tile_ref[i + 1] >> 24) == 255
+                && (tile_ref[i - TILE_SIZE] >> 24) == 255
+                && (tile_ref[i + TILE_SIZE] >> 24) == 255
+            {
+                assert_eq!(
+                    a_fast, 255,
+                    "interior pixel {i}: fast={a_fast}, ref={a_ref}"
+                );
+            }
+        }
+        assert!(
+            max_diff <= 64,
+            "max alpha diff too high: {max_diff} (sum={sum_diff})"
+        );
     }
 }

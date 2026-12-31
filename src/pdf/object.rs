@@ -1,8 +1,11 @@
 //! Step 2: Arena-backed PDF indirect object parser, Type 2 `/ObjStm` resolver,
 //! and stream filter decoder.
 
+use std::borrow::Cow;
+
 use crate::arena::PageArena;
 use crate::inflate::{self, CcittParams, FilterDecodeParms, PredictorParams, StreamFilter};
+use crate::pdf::crypto::{CryptMethod, PdfCrypto};
 use crate::pdf::{ObjKind, ObjRef, XRefTable};
 use crate::simd_lexer::{SimdLexer, Token};
 use crate::{PdfError, Span};
@@ -23,6 +26,7 @@ pub struct DictEntry<'a> {
 pub struct PdfStream<'a> {
     pub dict: &'a [DictEntry<'a>],
     pub data: Span,
+    pub obj_ref: Option<ObjRef>,
 }
 
 /// Arena-allocated PDF object value (`Copy` and zero-copy for strings/names/streams).
@@ -35,6 +39,7 @@ pub enum PdfObj<'a> {
     Name(Span),
     LitString(Span),
     HexString(Span),
+    DecryptedBytes(&'a [u8]),
     Ref(ObjRef),
     Array(&'a [PdfObj<'a>]),
     Dict(&'a [DictEntry<'a>]),
@@ -53,6 +58,7 @@ pub struct ResolvedObj<'a> {
 pub struct PdfDoc<'d> {
     data: &'d [u8],
     xref: &'d XRefTable,
+    crypto: Option<PdfCrypto>,
 }
 
 impl<'a> PdfObj<'a> {
@@ -268,11 +274,355 @@ fn parse_filter_name(name: &[u8]) -> Result<StreamFilter, PdfError> {
     }
 }
 
+#[inline]
+fn is_pdf_ws(b: u8) -> bool {
+    matches!(b, 0x00 | 0x09 | 0x0A | 0x0C | 0x0D | 0x20)
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes a PDF hex string payload (without outer `<...>` delimiters),
+/// ignoring PDF whitespace and padding an odd trailing nibble with `0`.
+fn decode_hex_bytes(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() / 2 + 1);
+    let mut high: Option<u8> = None;
+    for &b in raw {
+        if is_pdf_ws(b) {
+            continue;
+        }
+        let Some(n) = hex_nibble(b) else {
+            continue;
+        };
+        if let Some(hi) = high.take() {
+            out.push((hi << 4) | n);
+        } else {
+            high = Some(n);
+        }
+    }
+    if let Some(hi) = high {
+        out.push(hi << 4);
+    }
+    out
+}
+
+/// Decodes a PDF literal string payload (without outer `(...)` delimiters),
+/// handling standard escapes, octal `\ddd`, and line continuations while
+/// preserving bare bytes verbatim (required for binary crypto values).
+fn decode_lit_bytes(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let b = raw[i];
+        if b == b'\\' {
+            i += 1;
+            if i >= raw.len() {
+                break;
+            }
+            match raw[i] {
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0C),
+                b'(' => out.push(b'('),
+                b')' => out.push(b')'),
+                b'\\' => out.push(b'\\'),
+                b'\n' => {}
+                b'\r' => {
+                    if raw.get(i + 1) == Some(&b'\n') {
+                        i += 1;
+                    }
+                }
+                c @ b'0'..=b'7' => {
+                    let mut val = c - b'0';
+                    if let Some(&c2 @ b'0'..=b'7') = raw.get(i + 1) {
+                        i += 1;
+                        val = val.wrapping_mul(8).wrapping_add(c2 - b'0');
+                        if let Some(&c3 @ b'0'..=b'7') = raw.get(i + 1) {
+                            i += 1;
+                            val = val.wrapping_mul(8).wrapping_add(c3 - b'0');
+                        }
+                    }
+                    out.push(val);
+                }
+                other => out.push(other),
+            }
+            i += 1;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Decodes raw bytes from a `LitString`, `HexString`, or `DecryptedBytes` object.
+fn decode_pdf_string_raw(obj: PdfObj<'_>, backing: &[u8]) -> Option<Vec<u8>> {
+    match obj {
+        PdfObj::LitString(sp) => Some(decode_lit_bytes(sp.as_bytes(backing)?)),
+        PdfObj::HexString(sp) => Some(decode_hex_bytes(sp.as_bytes(backing)?)),
+        PdfObj::DecryptedBytes(bytes) => Some(bytes.to_vec()),
+        _ => None,
+    }
+}
+
+/// Decodes `trailer.id[0]`, stripping outer `<...>` or `(...)` delimiters if present.
+fn decode_trailer_id_bytes(raw: &[u8]) -> Vec<u8> {
+    if raw.len() >= 2 && raw.starts_with(b"<") && raw.ends_with(b">") {
+        decode_hex_bytes(&raw[1..raw.len() - 1])
+    } else if raw.len() >= 2 && raw.starts_with(b"(") && raw.ends_with(b")") {
+        decode_lit_bytes(&raw[1..raw.len() - 1])
+    } else {
+        raw.to_vec()
+    }
+}
+
+/// Recursively decrypts string objects inside an indirect object value,
+/// storing decrypted bytes in `arena` as `PdfObj::DecryptedBytes`.
+fn decrypt_parsed_obj<'a>(
+    crypto: &PdfCrypto,
+    obj_ref: ObjRef,
+    obj: PdfObj<'a>,
+    backing: &'a [u8],
+    arena: &'a PageArena,
+    depth: u32,
+) -> Result<PdfObj<'a>, PdfError> {
+    if depth > MAX_OBJ_DEPTH {
+        return Err(PdfError::RecursionLimitExceeded);
+    }
+    match obj {
+        PdfObj::LitString(sp) => {
+            let raw = decode_lit_bytes(sp.as_bytes(backing).ok_or(PdfError::InvalidObject)?);
+            let dec = crypto.decrypt_string(obj_ref, &raw)?;
+            let slice = arena
+                .alloc_slice_copy(&dec)
+                .ok_or(PdfError::ArenaExhausted)?;
+            Ok(PdfObj::DecryptedBytes(slice))
+        }
+        PdfObj::HexString(sp) => {
+            let raw = decode_hex_bytes(sp.as_bytes(backing).ok_or(PdfError::InvalidObject)?);
+            let dec = crypto.decrypt_string(obj_ref, &raw)?;
+            let slice = arena
+                .alloc_slice_copy(&dec)
+                .ok_or(PdfError::ArenaExhausted)?;
+            Ok(PdfObj::DecryptedBytes(slice))
+        }
+        PdfObj::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for &elem in arr {
+                out.push(decrypt_parsed_obj(
+                    crypto,
+                    obj_ref,
+                    elem,
+                    backing,
+                    arena,
+                    depth + 1,
+                )?);
+            }
+            let slice = arena
+                .alloc_slice_copy(&out)
+                .ok_or(PdfError::ArenaExhausted)?;
+            Ok(PdfObj::Array(slice))
+        }
+        PdfObj::Dict(entries) => {
+            let mut out = Vec::with_capacity(entries.len());
+            for &entry in entries {
+                let val =
+                    decrypt_parsed_obj(crypto, obj_ref, entry.val, backing, arena, depth + 1)?;
+                out.push(DictEntry {
+                    key: entry.key,
+                    val,
+                });
+            }
+            let slice = arena
+                .alloc_slice_copy(&out)
+                .ok_or(PdfError::ArenaExhausted)?;
+            Ok(PdfObj::Dict(slice))
+        }
+        PdfObj::Stream(stm) => {
+            let mut out = Vec::with_capacity(stm.dict.len());
+            for &entry in stm.dict {
+                let val =
+                    decrypt_parsed_obj(crypto, obj_ref, entry.val, backing, arena, depth + 1)?;
+                out.push(DictEntry {
+                    key: entry.key,
+                    val,
+                });
+            }
+            let slice = arena
+                .alloc_slice_copy(&out)
+                .ok_or(PdfError::ArenaExhausted)?;
+            Ok(PdfObj::Stream(PdfStream {
+                dict: slice,
+                data: stm.data,
+                obj_ref: stm.obj_ref,
+            }))
+        }
+        other => Ok(other),
+    }
+}
+
+fn parse_crypt_filter_entry<'a>(
+    doc: &PdfDoc<'_>,
+    cf_dict: PdfObj<'a>,
+    cf_backing: &'a [u8],
+    name: &[u8],
+    arena: &'a PageArena,
+) -> (CryptMethod, Option<u32>) {
+    if name == b"Identity" {
+        return (CryptMethod::None, None);
+    }
+    let Some(entry_raw) = cf_dict.dict_get(cf_backing, name) else {
+        return (CryptMethod::None, None);
+    };
+    let Ok(entry_res) = doc.follow_refs(entry_raw, cf_backing, arena, 0) else {
+        return (CryptMethod::None, None);
+    };
+    let method = match entry_res
+        .obj
+        .dict_get(entry_res.backing, b"CFM")
+        .and_then(|v| doc.follow_refs(v, entry_res.backing, arena, 0).ok())
+        .and_then(|r| r.obj.as_name(r.backing))
+    {
+        Some(b"V2") => CryptMethod::Rc4,
+        Some(b"AESV2") => CryptMethod::Aes128,
+        Some(b"None") | None => CryptMethod::None,
+        Some(_) => CryptMethod::None,
+    };
+    let length_bits = entry_res
+        .obj
+        .dict_get(entry_res.backing, b"Length")
+        .and_then(|v| doc.resolve_to_i64(v, entry_res.backing, arena, 0).ok())
+        .and_then(|l| u32::try_from(l).ok())
+        .map(|l| if l <= 32 { l.saturating_mul(8) } else { l });
+    (method, length_bits)
+}
+
 impl<'d> PdfDoc<'d> {
-    /// Creates a new document handle from a PDF byte buffer and parsed XRef table.
-    #[inline]
-    pub const fn new(data: &'d [u8], xref: &'d XRefTable) -> Self {
-        Self { data, xref }
+    /// Creates a new document handle from a PDF byte buffer and parsed XRef table,
+    /// initializing standard PDF decryption if `/Encrypt` is present in the trailer.
+    pub fn new(data: &'d [u8], xref: &'d XRefTable) -> Self {
+        let mut doc = Self {
+            data,
+            xref,
+            crypto: None,
+        };
+        if let Some(enc_ref) = xref.trailer.encrypt
+            && let Ok(arena) = PageArena::new(64 * 1024)
+            && let Ok(enc_res) = doc.resolve_ref(enc_ref, &arena)
+        {
+            let filter_ok = enc_res
+                .obj
+                .dict_get(enc_res.backing, b"Filter")
+                .and_then(|v| doc.follow_refs(v, enc_res.backing, &arena, 0).ok())
+                .and_then(|r| r.obj.as_name(r.backing))
+                == Some(b"Standard");
+            if filter_ok {
+                let v = enc_res
+                    .obj
+                    .dict_get(enc_res.backing, b"V")
+                    .and_then(|x| doc.resolve_to_i64(x, enc_res.backing, &arena, 0).ok())
+                    .unwrap_or(0);
+                let r = enc_res
+                    .obj
+                    .dict_get(enc_res.backing, b"R")
+                    .and_then(|x| doc.resolve_to_i64(x, enc_res.backing, &arena, 0).ok())
+                    .unwrap_or(0);
+                let top_len = enc_res
+                    .obj
+                    .dict_get(enc_res.backing, b"Length")
+                    .and_then(|x| doc.resolve_to_i64(x, enc_res.backing, &arena, 0).ok())
+                    .and_then(|l| u32::try_from(l).ok());
+                let p = enc_res
+                    .obj
+                    .dict_get(enc_res.backing, b"P")
+                    .and_then(|x| doc.resolve_to_i64(x, enc_res.backing, &arena, 0).ok())
+                    .map(|val| val as i32)
+                    .unwrap_or(0);
+                let o_val = enc_res
+                    .obj
+                    .dict_get(enc_res.backing, b"O")
+                    .and_then(|x| doc.follow_refs(x, enc_res.backing, &arena, 0).ok())
+                    .and_then(|res| decode_pdf_string_raw(res.obj, res.backing));
+                let u_val = enc_res
+                    .obj
+                    .dict_get(enc_res.backing, b"U")
+                    .and_then(|x| doc.follow_refs(x, enc_res.backing, &arena, 0).ok())
+                    .and_then(|res| decode_pdf_string_raw(res.obj, res.backing));
+                let encrypt_metadata = enc_res
+                    .obj
+                    .dict_get(enc_res.backing, b"EncryptMetadata")
+                    .and_then(|x| doc.resolve_to_bool(x, enc_res.backing, &arena, 0).ok())
+                    .unwrap_or(true);
+                let id0 = xref
+                    .trailer
+                    .id
+                    .and_then(|ids| ids[0].as_bytes(data))
+                    .map(decode_trailer_id_bytes)
+                    .unwrap_or_default();
+
+                let (stm_method, str_method, cf_len) = match v {
+                    1 | 2 => (CryptMethod::Rc4, CryptMethod::Rc4, None),
+                    4 => {
+                        let cf_res = enc_res
+                            .obj
+                            .dict_get(enc_res.backing, b"CF")
+                            .and_then(|x| doc.follow_refs(x, enc_res.backing, &arena, 0).ok());
+                        let stmf_name = enc_res
+                            .obj
+                            .dict_get(enc_res.backing, b"StmF")
+                            .and_then(|x| doc.follow_refs(x, enc_res.backing, &arena, 0).ok())
+                            .and_then(|res| res.obj.as_name(res.backing))
+                            .unwrap_or(b"Identity");
+                        let strf_name = enc_res
+                            .obj
+                            .dict_get(enc_res.backing, b"StrF")
+                            .and_then(|x| doc.follow_refs(x, enc_res.backing, &arena, 0).ok())
+                            .and_then(|res| res.obj.as_name(res.backing))
+                            .unwrap_or(b"Identity");
+                        if let Some(cf) = cf_res {
+                            let (stm_m, stm_l) = parse_crypt_filter_entry(
+                                &doc, cf.obj, cf.backing, stmf_name, &arena,
+                            );
+                            let (str_m, str_l) = parse_crypt_filter_entry(
+                                &doc, cf.obj, cf.backing, strf_name, &arena,
+                            );
+                            (stm_m, str_m, stm_l.or(str_l))
+                        } else {
+                            (CryptMethod::None, CryptMethod::None, None)
+                        }
+                    }
+                    _ => (CryptMethod::None, CryptMethod::None, None),
+                };
+
+                let length_bits = top_len.or(cf_len).unwrap_or(if v == 1 { 40 } else { 128 });
+
+                if let (Some(o_bytes), Some(u_bytes)) = (o_val, u_val) {
+                    doc.crypto = PdfCrypto::new_standard(
+                        v,
+                        r,
+                        length_bits,
+                        p,
+                        &o_bytes,
+                        &u_bytes,
+                        &id0,
+                        encrypt_metadata,
+                        stm_method,
+                        str_method,
+                        enc_ref.num,
+                    );
+                }
+            }
+        }
+        doc
     }
 
     /// Returns the underlying PDF byte buffer.
@@ -408,8 +758,19 @@ impl<'d> PdfDoc<'d> {
 
                 match lexer.next_token()? {
                     Some(Token::Keyword(kw)) if kw.as_bytes(self.data) == Some(b"endobj") => {
+                        let obj = if let Some(crypto) = self.crypto
+                            && num != crypto.encrypt_obj_num()
+                        {
+                            let obj_ref = ObjRef {
+                                num,
+                                generation: entry.generation(),
+                            };
+                            decrypt_parsed_obj(&crypto, obj_ref, val, self.data, arena, 0)?
+                        } else {
+                            val
+                        };
                         Ok(ResolvedObj {
-                            obj: val,
+                            obj,
                             backing: self.data,
                         })
                     }
@@ -455,10 +816,25 @@ impl<'d> PdfDoc<'d> {
 
                         let data_span = Span::from_range(stream_start, stream_end)
                             .ok_or(PdfError::InvalidObject)?;
+                        let obj_ref = ObjRef {
+                            num,
+                            generation: entry.generation(),
+                        };
+                        let dict_entries = if let Some(crypto) = self.crypto
+                            && num != crypto.encrypt_obj_num()
+                        {
+                            match decrypt_parsed_obj(&crypto, obj_ref, val, self.data, arena, 0)? {
+                                PdfObj::Dict(d) => d,
+                                _ => return Err(PdfError::InvalidObject),
+                            }
+                        } else {
+                            dict_entries
+                        };
                         Ok(ResolvedObj {
                             obj: PdfObj::Stream(PdfStream {
                                 dict: dict_entries,
                                 data: data_span,
+                                obj_ref: Some(obj_ref),
                             }),
                             backing: self.data,
                         })
@@ -643,6 +1019,43 @@ impl<'d> PdfDoc<'d> {
         resolved.obj.as_bool().ok_or(PdfError::InvalidObject)
     }
 
+    /// Returns the raw (decrypted, still filter-encoded) bytes of a PDF stream.
+    pub fn raw_stream_bytes<'a>(
+        &self,
+        stream: PdfStream<'a>,
+        backing: &'a [u8],
+    ) -> Result<Cow<'a, [u8]>, PdfError> {
+        let raw = stream
+            .data
+            .as_bytes(backing)
+            .ok_or(PdfError::InvalidObject)?;
+        let Some(crypto) = self.crypto else {
+            return Ok(Cow::Borrowed(raw));
+        };
+        let Some(obj_ref) = stream.obj_ref else {
+            return Ok(Cow::Borrowed(raw));
+        };
+        if obj_ref.num == crypto.encrypt_obj_num() {
+            return Ok(Cow::Borrowed(raw));
+        }
+        if PdfObj::dict_get_raw(stream.dict, backing, b"Type").and_then(|v| v.as_name(backing))
+            == Some(b"XRef")
+        {
+            return Ok(Cow::Borrowed(raw));
+        }
+        let is_crypt_identity = PdfObj::dict_get_raw(stream.dict, backing, b"Filter")
+            .and_then(|v| v.as_name(backing))
+            == Some(b"Crypt")
+            && PdfObj::dict_get_raw(stream.dict, backing, b"DecodeParms")
+                .and_then(|dp| dp.dict_get(backing, b"Name"))
+                .and_then(|n| n.as_name(backing))
+                == Some(b"Identity");
+        if is_crypt_identity {
+            return Ok(Cow::Borrowed(raw));
+        }
+        Ok(Cow::Owned(crypto.decrypt_stream(obj_ref, raw)?))
+    }
+
     /// Decodes a PDF stream's `/Filter` and `/DecodeParms` pipeline up to `max_output` bytes.
     pub fn decode_stream(
         &self,
@@ -667,16 +1080,13 @@ impl<'d> PdfDoc<'d> {
             return Err(PdfError::RecursionLimitExceeded);
         }
 
-        let raw = stream
-            .data
-            .as_bytes(backing)
-            .ok_or(PdfError::InvalidObject)?;
+        let raw = self.raw_stream_bytes(stream, backing)?;
 
         let Some(filter_raw) = PdfObj::dict_get_raw(stream.dict, backing, b"Filter") else {
             if raw.len() > max_output {
                 return Err(PdfError::OutputLimitExceeded);
             }
-            return Ok(raw.to_vec());
+            return Ok(raw.into_owned());
         };
 
         let filter_res = self.follow_refs(filter_raw, backing, arena, depth)?;
@@ -689,7 +1099,7 @@ impl<'d> PdfDoc<'d> {
                 if raw.len() > max_output {
                     return Err(PdfError::OutputLimitExceeded);
                 }
-                return Ok(raw.to_vec());
+                return Ok(raw.into_owned());
             }
             PdfObj::Name(sp) => {
                 let name = sp
@@ -704,7 +1114,7 @@ impl<'d> PdfDoc<'d> {
                     if raw.len() > max_output {
                         return Err(PdfError::OutputLimitExceeded);
                     }
-                    return Ok(raw.to_vec());
+                    return Ok(raw.into_owned());
                 }
                 if arr.len() > MAX_FILTER_CHAIN {
                     return Err(PdfError::FilterError("filter chain exceeds maximum length"));
@@ -759,7 +1169,7 @@ impl<'d> PdfDoc<'d> {
             }
         }
 
-        inflate::decode_filter_chain(&chain[..chain_len], raw, max_output)
+        inflate::decode_filter_chain(&chain[..chain_len], raw.as_ref(), max_output)
     }
 
     #[inline(never)]
@@ -1336,5 +1746,166 @@ mod tests {
             doc.resolve_object_num(1, &arena).unwrap_err(),
             PdfError::RecursionLimitExceeded
         );
+    }
+
+    #[test]
+    fn test_decode_string_helpers() {
+        assert_eq!(decode_hex_bytes(b"48 65 6c6c6F"), b"Hello");
+        assert_eq!(decode_hex_bytes(b"ABC"), vec![0xAB, 0xC0]);
+        assert_eq!(decode_trailer_id_bytes(b"<0123ab>"), vec![0x01, 0x23, 0xAB]);
+        assert_eq!(decode_trailer_id_bytes(b"(a\\(b\\)\\n)"), b"a(b)\n");
+        assert_eq!(decode_lit_bytes(b"\\101\\\n\\r\\t\\\\"), b"A\r\t\\");
+    }
+
+    fn hex_encode_upper(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            s.push(HEX[(b >> 4) as usize] as char);
+            s.push(HEX[(b & 0x0F) as usize] as char);
+        }
+        s
+    }
+
+    #[test]
+    fn test_encrypted_v2_r3_rc4_stream_and_string_decrypt() {
+        // Compute a valid V2/R3 RC4 file key and matching Algorithm 5 /U entry (empty user password).
+        const PADDING: [u8; 32] = [
+            0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA,
+            0x01, 0x08, 0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE,
+            0x64, 0x53, 0x69, 0x7A,
+        ];
+        let o_val = [0x11u8; 32];
+        let id0 = [0x01u8, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF];
+        let p: i32 = -4;
+        let mut h_in = Vec::with_capacity(32 + 32 + 4 + id0.len());
+        h_in.extend_from_slice(&PADDING);
+        h_in.extend_from_slice(&o_val);
+        h_in.extend_from_slice(&p.to_le_bytes());
+        h_in.extend_from_slice(&id0);
+        let mut fk = crate::pdf::crypto::md5(&h_in);
+        for _ in 0..50 {
+            fk = crate::pdf::crypto::md5(&fk);
+        }
+        let mut u_in = Vec::with_capacity(32 + id0.len());
+        u_in.extend_from_slice(&PADDING);
+        u_in.extend_from_slice(&id0);
+        let mut u_head = crate::pdf::crypto::md5(&u_in).to_vec();
+        for i in 0u8..20 {
+            let mut k_i = [0u8; 16];
+            for j in 0..16 {
+                k_i[j] = fk[j] ^ i;
+            }
+            u_head = crate::pdf::crypto::rc4(&k_i, &u_head);
+        }
+        let mut u_val = [0u8; 32];
+        u_val[..16].copy_from_slice(&u_head);
+        let crypto = PdfCrypto::new_standard(
+            2,
+            3,
+            128,
+            p,
+            &o_val,
+            &u_val,
+            &id0,
+            true,
+            CryptMethod::Rc4,
+            CryptMethod::Rc4,
+            6,
+        )
+        .unwrap();
+
+        let plain_contents = b"BT /F1 12 Tf (Hi) Tj ET";
+        let plain_palette = [0xFFu8, 0x00, 0x00, 0x00, 0xFF, 0x00];
+
+        // RC4 is symmetric, so decrypt == encrypt.
+        let enc_contents = crypto
+            .decrypt_stream(
+                ObjRef {
+                    num: 4,
+                    generation: 0,
+                },
+                plain_contents,
+            )
+            .unwrap();
+        let enc_palette = crypto
+            .decrypt_string(
+                ObjRef {
+                    num: 5,
+                    generation: 0,
+                },
+                &plain_palette,
+            )
+            .unwrap();
+
+        let mut stm_body = Vec::new();
+        stm_body.extend_from_slice(
+            format!("<< /Length {} >>\nstream\n", enc_contents.len()).as_bytes(),
+        );
+        stm_body.extend_from_slice(&enc_contents);
+        stm_body.extend_from_slice(b"\nendstream");
+
+        let obj5_body = format!(
+            "[/Indexed /DeviceRGB 1 <{}>]",
+            hex_encode_upper(&enc_palette)
+        );
+        let obj6_body = format!(
+            "<< /Filter /Standard /V 2 /R 3 /Length 128 /P {} /O <{}> /U <{}> >>",
+            p,
+            hex_encode_upper(&o_val),
+            hex_encode_upper(&u_val)
+        );
+
+        let objects: &[(u32, u16, &[u8])] = &[
+            (1, 0, b"<< /Type /Catalog /Pages 2 0 R >>"),
+            (2, 0, b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>"),
+            (3, 0, b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>"),
+            (4, 0, &stm_body),
+            (5, 0, obj5_body.as_bytes()),
+            (6, 0, obj6_body.as_bytes()),
+        ];
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let mut max_num = 0u32;
+        for &(num, _, _) in objects {
+            max_num = max_num.max(num);
+        }
+        let mut offsets = vec![0usize; (max_num + 1) as usize];
+        for &(num, generation, body) in objects {
+            offsets[num as usize] = pdf.len();
+            pdf.extend_from_slice(format!("{num} {generation} obj\n").as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", max_num + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for &off in &offsets[1..] {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        let id_hex = hex_encode_upper(&id0);
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R /Encrypt 6 0 R /ID [<{id_hex}> <{id_hex}>] >>\nstartxref\n{xref_off}\n%%EOF\n",
+                max_num + 1
+            )
+            .as_bytes(),
+        );
+
+        let xref = XRefTable::parse(&pdf).unwrap();
+        let arena = PageArena::new(64 * 1024).unwrap();
+        let doc = PdfDoc::new(&pdf, &xref);
+        assert!(doc.crypto.is_some());
+
+        let res4 = doc.resolve_object_num(4, &arena).unwrap();
+        let stm4 = res4.obj.as_stream().unwrap();
+        let decoded4 = doc.decode_stream(stm4, res4.backing, &arena, 4096).unwrap();
+        assert_eq!(decoded4, plain_contents);
+
+        let res5 = doc.resolve_object_num(5, &arena).unwrap();
+        let arr5 = res5.obj.as_array().unwrap();
+        assert_eq!(arr5.len(), 4);
+        assert_eq!(arr5[3], PdfObj::DecryptedBytes(plain_palette.as_slice()));
     }
 }

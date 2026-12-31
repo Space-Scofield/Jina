@@ -1,6 +1,7 @@
 //! Core PDF object reference, packed XRef entry, trailer, and XRef table types.
 
 pub mod content;
+pub mod crypto;
 pub mod function;
 pub mod object;
 pub mod page;

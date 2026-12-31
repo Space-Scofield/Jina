@@ -8,7 +8,7 @@ use crate::PdfError;
 use crate::arena::PageArena;
 use crate::display_list::FontEntry;
 use crate::pdf::ObjRef;
-use crate::pdf::object::{PdfDoc, ResolvedObj};
+use crate::pdf::object::{PdfDoc, PdfObj, ResolvedObj};
 use crate::simd_lexer::{SimdLexer, Token};
 
 // ---------------------------------------------------------------------------
@@ -377,7 +377,8 @@ impl TableSpan {
 }
 
 /// Zero-dependency SFNT/TrueType font parser supporting simple & compound glyphs,
-/// `cmap` formats 12, 4, and 0, `hmtx` horizontal metrics, and OpenType `OTTO` CFF tables.
+/// `cmap` formats 12, 6, 4, and 0, `post` formats 1.0/2.0/2.5, `hmtx` horizontal metrics,
+/// and OpenType `OTTO` CFF tables.
 #[derive(Debug, Clone)]
 pub struct TrueTypeFont {
     data: Vec<u8>,
@@ -391,6 +392,14 @@ pub struct TrueTypeFont {
     hhea: TableSpan,
     hmtx: TableSpan,
     cmap: TableSpan,
+    #[allow(dead_code)]
+    post: TableSpan,
+    cmap_3_1: Option<usize>,
+    cmap_3_10: Option<usize>,
+    cmap_0: Option<usize>,
+    cmap_3_0: Option<usize>,
+    cmap_1_0: Option<usize>,
+    post_names: Vec<(String, u16)>,
     cff: Option<CffFont>,
     pub units_per_em: u16,
     pub index_to_loc_format: i16,
@@ -431,6 +440,7 @@ impl TrueTypeFont {
         let mut hhea = TableSpan::default();
         let mut hmtx = TableSpan::default();
         let mut cmap = TableSpan::default();
+        let mut post = TableSpan::default();
         let mut cff_span = TableSpan::default();
 
         for i in 0..usize::from(num_tables) {
@@ -455,6 +465,7 @@ impl TrueTypeFont {
                 b"hhea" => hhea = span,
                 b"hmtx" => hmtx = span,
                 b"cmap" => cmap = span,
+                b"post" => post = span,
                 b"CFF " => cff_span = span,
                 _ => {}
             }
@@ -504,6 +515,58 @@ impl TrueTypeFont {
             }
         }
 
+        let mut cmap_3_1 = None;
+        let mut cmap_3_10 = None;
+        let mut cmap_0 = None;
+        let mut cmap_0_fmt = 0u16;
+        let mut cmap_3_0 = None;
+        let mut cmap_1_0 = None;
+        if let Some(cmap_bytes) = cmap.slice(bytes)
+            && let Some(num_sub) = read_u16_be(cmap_bytes, 2)
+        {
+            for i in 0..usize::from(num_sub) {
+                let rec = 4 + i * 8;
+                let (Some(plat), Some(enc), Some(sub_off_u32)) = (
+                    read_u16_be(cmap_bytes, rec),
+                    read_u16_be(cmap_bytes, rec + 2),
+                    read_u32_be(cmap_bytes, rec + 4),
+                ) else {
+                    continue;
+                };
+                let sub_off = sub_off_u32 as usize;
+                let Some(fmt) = read_u16_be(cmap_bytes, sub_off) else {
+                    continue;
+                };
+                if !matches!(fmt, 0 | 4 | 6 | 12) {
+                    continue;
+                }
+                match (plat, enc) {
+                    (3, 10) => cmap_3_10 = Some(sub_off),
+                    (3, 1) => cmap_3_1 = Some(sub_off),
+                    (3, 0) => cmap_3_0 = Some(sub_off),
+                    (1, 0) => cmap_1_0 = Some(sub_off),
+                    (0, _) => {
+                        let prio = match fmt {
+                            12 => 4,
+                            4 => 3,
+                            6 => 2,
+                            _ => 1,
+                        };
+                        if prio > cmap_0_fmt {
+                            cmap_0_fmt = prio;
+                            cmap_0 = Some(sub_off);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let post_names = post
+            .slice(bytes)
+            .map(|p| parse_post_table(p, num_glyphs))
+            .unwrap_or_default();
+
         Ok(Self {
             data: bytes.to_vec(),
             head,
@@ -513,6 +576,13 @@ impl TrueTypeFont {
             hhea,
             hmtx,
             cmap,
+            post,
+            cmap_3_1,
+            cmap_3_10,
+            cmap_0,
+            cmap_3_0,
+            cmap_1_0,
+            post_names,
             cff,
             units_per_em,
             index_to_loc_format,
@@ -521,53 +591,117 @@ impl TrueTypeFont {
         })
     }
 
-    /// Maps a Unicode scalar code point to a TrueType glyph ID (`cmap` Format 12 > 4 > 0).
-    pub fn map_char(&self, code: u32) -> Option<u16> {
-        let cmap = self.cmap.slice(&self.data)?;
-        let num_tables = read_u16_be(cmap, 2)?;
-        let mut best_fmt12: Option<usize> = None;
-        let mut best_fmt4: Option<usize> = None;
-        let mut best_fmt0: Option<usize> = None;
+    /// Returns unitsPerEm as `f32`.
+    #[inline]
+    pub fn units_per_em(&self) -> f32 {
+        f32::from(self.units_per_em)
+    }
 
-        for i in 0..usize::from(num_tables) {
-            let rec = 4 + i * 8;
-            let (Some(plat), Some(enc), Some(sub_off_u32)) = (
-                read_u16_be(cmap, rec),
-                read_u16_be(cmap, rec + 2),
-                read_u32_be(cmap, rec + 4),
-            ) else {
-                continue;
-            };
-            let sub_off = sub_off_u32 as usize;
-            let Some(fmt) = read_u16_be(cmap, sub_off) else {
-                continue;
-            };
-            let is_unicode = plat == 0 || (plat == 3 && (enc == 1 || enc == 10));
-            match fmt {
-                12 if is_unicode || best_fmt12.is_none() => best_fmt12 = Some(sub_off),
-                4 if is_unicode || best_fmt4.is_none() => best_fmt4 = Some(sub_off),
-                0 if best_fmt0.is_none() => best_fmt0 = Some(sub_off),
-                _ => {}
-            }
-        }
-
-        if let Some(off) = best_fmt12
-            && let Some(gid) = Self::cmap_fmt12(cmap, off, code)
+    /// Looks up a glyph ID by PostScript name from the `post` table (or embedded CFF table).
+    pub fn gid_by_name(&self, name: &str) -> Option<u16> {
+        if let Ok(idx) = self
+            .post_names
+            .binary_search_by(|(n, _)| n.as_str().cmp(name))
         {
-            return Some(gid);
+            return Some(self.post_names[idx].1);
         }
-        if let Some(off) = best_fmt4
-            && let Some(gid) = Self::cmap_fmt4(cmap, off, code)
-        {
-            return Some(gid);
-        }
-        if let Some(off) = best_fmt0
-            && code < 256
-        {
-            let gid = u16::from(*cmap.get(off.checked_add(6 + code as usize)?)?);
-            return if gid == 0 { None } else { Some(gid) };
+        if let Some(cff) = &self.cff {
+            return cff.gid_by_name(name);
         }
         None
+    }
+
+    /// Looks up a code in a specific `cmap` subtable offset (supports Formats 0, 4, 6, 12).
+    fn lookup_cmap_subtable(cmap: &[u8], off: usize, code: u32) -> Option<u16> {
+        let fmt = read_u16_be(cmap, off)?;
+        match fmt {
+            12 => Self::cmap_fmt12(cmap, off, code),
+            4 => Self::cmap_fmt4(cmap, off, code),
+            6 => Self::cmap_fmt6(cmap, off, code),
+            0 if code < 256 => {
+                let gid = u16::from(*cmap.get(off.checked_add(6 + code as usize)?)?);
+                if gid == 0 { None } else { Some(gid) }
+            }
+            _ => None,
+        }
+    }
+
+    /// Maps a Unicode scalar code point via `(3,10)` -> `(3,1)` -> `(0,*)`.
+    pub fn map_unicode(&self, cp: u32) -> Option<u16> {
+        let cmap = self.cmap.slice(&self.data)?;
+        for off in [self.cmap_3_10, self.cmap_3_1, self.cmap_0]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(gid) = Self::lookup_cmap_subtable(cmap, off, cp) {
+                return Some(gid);
+            }
+        }
+        None
+    }
+
+    /// Maps a symbolic character code via MS Symbol `(3,0)` (`0xF000 | code` then `code`).
+    pub fn map_symbol(&self, code: u8) -> Option<u16> {
+        let cmap = self.cmap.slice(&self.data)?;
+        let off = self.cmap_3_0?;
+        Self::lookup_cmap_subtable(cmap, off, 0xF000 | u32::from(code))
+            .or_else(|| Self::lookup_cmap_subtable(cmap, off, u32::from(code)))
+    }
+
+    /// Maps a Mac Roman character code via `(1,0)`.
+    pub fn map_mac_roman(&self, code: u8) -> Option<u16> {
+        let cmap = self.cmap.slice(&self.data)?;
+        let off = self.cmap_1_0?;
+        Self::lookup_cmap_subtable(cmap, off, u32::from(code))
+    }
+
+    /// Returns `true` if the font contains an MS Symbol `(3,0)` cmap subtable.
+    #[inline]
+    pub const fn has_symbol_cmap(&self) -> bool {
+        self.cmap_3_0.is_some()
+    }
+
+    /// Returns `true` if the font contains a Unicode `(3,10)`, `(3,1)`, or `(0,*)` cmap subtable.
+    #[inline]
+    pub const fn has_unicode_cmap(&self) -> bool {
+        self.cmap_3_10.is_some() || self.cmap_3_1.is_some() || self.cmap_0.is_some()
+    }
+
+    /// Returns `true` if the font contains a Mac Roman `(1,0)` cmap subtable.
+    #[inline]
+    pub const fn has_mac_roman_cmap(&self) -> bool {
+        self.cmap_1_0.is_some()
+    }
+
+    /// Maps a Unicode scalar code point to a TrueType glyph ID (`cmap` Format 12 > 4 > 6 > 0).
+    pub fn map_char(&self, code: u32) -> Option<u16> {
+        if let Some(gid) = self.map_unicode(code) {
+            return Some(gid);
+        }
+        let cmap = self.cmap.slice(&self.data)?;
+        if let Some(off) = self.cmap_1_0
+            && let Some(gid) = Self::lookup_cmap_subtable(cmap, off, code)
+        {
+            return Some(gid);
+        }
+        if let Some(off) = self.cmap_3_0
+            && let Some(gid) = Self::lookup_cmap_subtable(cmap, off, code)
+        {
+            return Some(gid);
+        }
+        None
+    }
+
+    fn cmap_fmt6(cmap: &[u8], off: usize, code: u32) -> Option<u16> {
+        let code16 = u16::try_from(code).ok()?;
+        let first_code = read_u16_be(cmap, off.checked_add(6)?)?;
+        let entry_count = read_u16_be(cmap, off.checked_add(8)?)?;
+        let idx = code16.checked_sub(first_code)?;
+        if idx >= entry_count {
+            return None;
+        }
+        let gid = read_u16_be(cmap, off.checked_add(10 + usize::from(idx) * 2)?)?;
+        if gid == 0 { None } else { Some(gid) }
     }
 
     fn cmap_fmt12(cmap: &[u8], off: usize, code: u32) -> Option<u16> {
@@ -1048,6 +1182,349 @@ impl TrueTypeFont {
     }
 }
 
+/// Standard 258 Macintosh PostScript glyph names (`post` Format 1.0 & 2.0).
+static MAC_GLYPH_NAMES: [&str; 258] = [
+    ".notdef",
+    ".null",
+    "nonmarkingreturn",
+    "space",
+    "exclam",
+    "quotedbl",
+    "numbersign",
+    "dollar",
+    "percent",
+    "ampersand",
+    "quotesingle",
+    "parenleft",
+    "parenright",
+    "asterisk",
+    "plus",
+    "comma",
+    "hyphen",
+    "period",
+    "slash",
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "colon",
+    "semicolon",
+    "less",
+    "equal",
+    "greater",
+    "question",
+    "at",
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H",
+    "I",
+    "J",
+    "K",
+    "L",
+    "M",
+    "N",
+    "O",
+    "P",
+    "Q",
+    "R",
+    "S",
+    "T",
+    "U",
+    "V",
+    "W",
+    "X",
+    "Y",
+    "Z",
+    "bracketleft",
+    "backslash",
+    "bracketright",
+    "asciicircum",
+    "underscore",
+    "grave",
+    "a",
+    "b",
+    "c",
+    "d",
+    "e",
+    "f",
+    "g",
+    "h",
+    "i",
+    "j",
+    "k",
+    "l",
+    "m",
+    "n",
+    "o",
+    "p",
+    "q",
+    "r",
+    "s",
+    "t",
+    "u",
+    "v",
+    "w",
+    "x",
+    "y",
+    "z",
+    "braceleft",
+    "bar",
+    "braceright",
+    "asciitilde",
+    "Adieresis",
+    "Aring",
+    "Ccedilla",
+    "Eacute",
+    "Ntilde",
+    "Odieresis",
+    "Udieresis",
+    "aacute",
+    "agrave",
+    "acircumflex",
+    "adieresis",
+    "atilde",
+    "aring",
+    "ccedilla",
+    "eacute",
+    "egrave",
+    "ecircumflex",
+    "edieresis",
+    "iacute",
+    "igrave",
+    "icircumflex",
+    "idieresis",
+    "ntilde",
+    "oacute",
+    "ograve",
+    "ocircumflex",
+    "odieresis",
+    "otilde",
+    "uacute",
+    "ugrave",
+    "ucircumflex",
+    "udieresis",
+    "dagger",
+    "degree",
+    "cent",
+    "sterling",
+    "section",
+    "bullet",
+    "paragraph",
+    "germandbls",
+    "registered",
+    "copyright",
+    "trademark",
+    "acute",
+    "dieresis",
+    "notequal",
+    "AE",
+    "Oslash",
+    "infinity",
+    "plusminus",
+    "lessequal",
+    "greaterequal",
+    "yen",
+    "mu",
+    "partialdiff",
+    "summation",
+    "product",
+    "pi",
+    "integral",
+    "ordfeminine",
+    "ordmasculine",
+    "Omega",
+    "ae",
+    "oslash",
+    "questiondown",
+    "exclamdown",
+    "logicalnot",
+    "radical",
+    "florin",
+    "approxequal",
+    "Delta",
+    "guillemotleft",
+    "guillemotright",
+    "ellipsis",
+    "nonbreakingspace",
+    "Agrave",
+    "Atilde",
+    "Otilde",
+    "OE",
+    "oe",
+    "endash",
+    "emdash",
+    "quotedblleft",
+    "quotedblright",
+    "quoteleft",
+    "quoteright",
+    "divide",
+    "lozenge",
+    "ydieresis",
+    "Ydieresis",
+    "fraction",
+    "currency",
+    "guilsinglleft",
+    "guilsinglright",
+    "fi",
+    "fl",
+    "daggerdbl",
+    "periodcentered",
+    "quotesinglbase",
+    "quotedblbase",
+    "perthousand",
+    "Acircumflex",
+    "Ecircumflex",
+    "Aacute",
+    "Edieresis",
+    "Egrave",
+    "Iacute",
+    "Icircumflex",
+    "Idieresis",
+    "Igrave",
+    "Oacute",
+    "Ocircumflex",
+    "apple",
+    "Ograve",
+    "Uacute",
+    "Ucircumflex",
+    "Ugrave",
+    "dotlessi",
+    "circumflex",
+    "tilde",
+    "macron",
+    "breve",
+    "dotaccent",
+    "ring",
+    "cedilla",
+    "hungarumlaut",
+    "ogonek",
+    "caron",
+    "Lslash",
+    "lslash",
+    "Scaron",
+    "scaron",
+    "Zcaron",
+    "zcaron",
+    "brokenbar",
+    "Eth",
+    "eth",
+    "Yacute",
+    "yacute",
+    "Thorn",
+    "thorn",
+    "minus",
+    "multiply",
+    "onesuperior",
+    "twosuperior",
+    "threesuperior",
+    "onehalf",
+    "onequarter",
+    "threequarters",
+    "franc",
+    "Gbreve",
+    "gbreve",
+    "Idotaccent",
+    "Scedilla",
+    "scedilla",
+    "Cacute",
+    "cacute",
+    "Ccaron",
+    "ccaron",
+    "dcroat",
+];
+
+fn parse_post_table(post: &[u8], num_glyphs: u16) -> Vec<(String, u16)> {
+    let Some(version) = read_u32_be(post, 0) else {
+        return Vec::new();
+    };
+    let mut names: Vec<(String, u16)> = Vec::new();
+    let max_g = usize::from(num_glyphs).min(65535);
+    match version {
+        0x0001_0000 => {
+            let count = max_g.min(MAC_GLYPH_NAMES.len());
+            names.reserve(count);
+            for (gid, &n) in MAC_GLYPH_NAMES.iter().enumerate().take(count) {
+                names.push((n.to_owned(), gid as u16));
+            }
+        }
+        0x0002_0000 => {
+            let Some(table_glyphs) = read_u16_be(post, 32) else {
+                return Vec::new();
+            };
+            let count = usize::from(table_glyphs).min(max_g);
+            let idx_base = 34usize;
+            let Some(str_base) = idx_base.checked_add(usize::from(table_glyphs) * 2) else {
+                return Vec::new();
+            };
+            if str_base > post.len() {
+                return Vec::new();
+            }
+            // Collect Pascal strings in order
+            let mut extra: Vec<&str> = Vec::new();
+            let mut pos = str_base;
+            while pos < post.len() && extra.len() < 65535 {
+                let len = usize::from(post[pos]);
+                pos += 1;
+                let Some(end) = pos.checked_add(len).filter(|&e| e <= post.len()) else {
+                    break;
+                };
+                if let Ok(s) = core::str::from_utf8(&post[pos..end]) {
+                    extra.push(s);
+                } else {
+                    extra.push("");
+                }
+                pos = end;
+            }
+            names.reserve(count);
+            for gid in 0..count {
+                let Some(ni) = read_u16_be(post, idx_base + gid * 2) else {
+                    break;
+                };
+                let n = if usize::from(ni) < MAC_GLYPH_NAMES.len() {
+                    MAC_GLYPH_NAMES[usize::from(ni)]
+                } else {
+                    let eidx = usize::from(ni) - MAC_GLYPH_NAMES.len();
+                    extra.get(eidx).copied().unwrap_or("")
+                };
+                if !n.is_empty() {
+                    names.push((n.to_owned(), gid as u16));
+                }
+            }
+        }
+        0x0002_5000 => {
+            let Some(table_glyphs) = read_u16_be(post, 32) else {
+                return Vec::new();
+            };
+            let count = usize::from(table_glyphs).min(max_g);
+            names.reserve(count);
+            for gid in 0..count {
+                let Some(&off_u8) = post.get(34 + gid) else {
+                    break;
+                };
+                let idx = (gid as isize) + isize::from(off_u8 as i8);
+                if idx >= 0 && (idx as usize) < MAC_GLYPH_NAMES.len() {
+                    names.push((MAC_GLYPH_NAMES[idx as usize].to_owned(), gid as u16));
+                }
+            }
+        }
+        _ => return Vec::new(),
+    }
+    names.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    names.dedup_by(|a, b| a.0 == b.0);
+    names
+}
+
 // ---------------------------------------------------------------------------
 // 3. CFF / Type 1C Parser
 // ---------------------------------------------------------------------------
@@ -1149,14 +1626,23 @@ fn read_cff_off(data: &[u8], pos: usize, off_size: u8) -> Result<usize, PdfError
 
 const MAX_CS_STACK: usize = 48;
 const MAX_SUBR_DEPTH: usize = 10;
+const MAX_CFF_OPS: usize = 16_384;
 
-/// Zero-dependency CFF v1 / Type 2 CharString font parser.
+/// Zero-dependency CFF v1 / Type 1C CharString font parser.
 #[derive(Debug, Clone)]
 pub struct CffFont {
     data: Vec<u8>,
     charstrings: CffIndex,
     global_subrs: CffIndex,
     local_subrs: CffIndex,
+    #[allow(dead_code)]
+    strings: CffIndex,
+    name_to_gid: Vec<(String, u16)>,
+    cid_to_gid: Vec<(u16, u16)>,
+    encoding: [Option<u16>; 256],
+    is_cid: bool,
+    has_custom_charset: bool,
+    pub font_matrix: [f32; 6],
     pub units_per_em: f32,
     pub default_width_x: f32,
     pub nominal_width_x: f32,
@@ -1164,12 +1650,609 @@ pub struct CffFont {
 
 #[derive(Default)]
 struct CffDictValues {
+    charset_off: Option<usize>,
+    encoding_off: Option<usize>,
     charstrings_off: Option<usize>,
     private_range: Option<(usize, usize)>,
+    font_matrix: Option<[f32; 6]>,
     units_per_em: Option<f32>,
+    is_cid: bool,
     subrs_rel: Option<usize>,
     default_width_x: f32,
     nominal_width_x: f32,
+}
+
+/// First 391 standard CFF strings (SIDs 0..=390), compact subset covering Standard/ISOAdobe/Expert.
+fn cff_std_string(sid: u16) -> Option<&'static str> {
+    const TABLE: [&str; 391] = [
+        ".notdef",
+        "space",
+        "exclam",
+        "quotedbl",
+        "numbersign",
+        "dollar",
+        "percent",
+        "ampersand",
+        "quoteright",
+        "parenleft",
+        "parenright",
+        "asterisk",
+        "plus",
+        "comma",
+        "hyphen",
+        "period",
+        "slash",
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "colon",
+        "semicolon",
+        "less",
+        "equal",
+        "greater",
+        "question",
+        "at",
+        "A",
+        "B",
+        "C",
+        "D",
+        "E",
+        "F",
+        "G",
+        "H",
+        "I",
+        "J",
+        "K",
+        "L",
+        "M",
+        "N",
+        "O",
+        "P",
+        "Q",
+        "R",
+        "S",
+        "T",
+        "U",
+        "V",
+        "W",
+        "X",
+        "Y",
+        "Z",
+        "bracketleft",
+        "backslash",
+        "bracketright",
+        "asciicircum",
+        "underscore",
+        "quoteleft",
+        "a",
+        "b",
+        "c",
+        "d",
+        "e",
+        "f",
+        "g",
+        "h",
+        "i",
+        "j",
+        "k",
+        "l",
+        "m",
+        "n",
+        "o",
+        "p",
+        "q",
+        "r",
+        "s",
+        "t",
+        "u",
+        "v",
+        "w",
+        "x",
+        "y",
+        "z",
+        "braceleft",
+        "bar",
+        "braceright",
+        "asciitilde",
+        "exclamdown",
+        "cent",
+        "sterling",
+        "fraction",
+        "yen",
+        "florin",
+        "section",
+        "currency",
+        "quotesingle",
+        "quotedblleft",
+        "guillemotleft",
+        "guilsinglleft",
+        "guilsinglright",
+        "fi",
+        "fl",
+        "endash",
+        "dagger",
+        "daggerdbl",
+        "periodcentered",
+        "paragraph",
+        "bullet",
+        "quotesinglbase",
+        "quotedblbase",
+        "quotedblright",
+        "guillemotright",
+        "ellipsis",
+        "perthousand",
+        "questiondown",
+        "grave",
+        "acute",
+        "circumflex",
+        "tilde",
+        "macron",
+        "breve",
+        "dotaccent",
+        "dieresis",
+        "ring",
+        "cedilla",
+        "hungarumlaut",
+        "ogonek",
+        "caron",
+        "emdash",
+        "AE",
+        "ordfeminine",
+        "Lslash",
+        "Oslash",
+        "OE",
+        "ordmasculine",
+        "ae",
+        "dotlessi",
+        "lslash",
+        "oslash",
+        "oe",
+        "germandbls",
+        "onesuperior",
+        "logicalnot",
+        "mu",
+        "trademark",
+        "Eth",
+        "onehalf",
+        "plusminus",
+        "Thorn",
+        "onequarter",
+        "divide",
+        "brokenbar",
+        "degree",
+        "thorn",
+        "threequarters",
+        "twosuperior",
+        "registered",
+        "minus",
+        "eth",
+        "multiply",
+        "threesuperior",
+        "copyright",
+        "Aacute",
+        "Acircumflex",
+        "Adieresis",
+        "Agrave",
+        "Aring",
+        "Atilde",
+        "Ccedilla",
+        "Eacute",
+        "Ecircumflex",
+        "Edieresis",
+        "Egrave",
+        "Iacute",
+        "Icircumflex",
+        "Idieresis",
+        "Igrave",
+        "Ntilde",
+        "Oacute",
+        "Ocircumflex",
+        "Odieresis",
+        "Ograve",
+        "Otilde",
+        "Scaron",
+        "Uacute",
+        "Ucircumflex",
+        "Udieresis",
+        "Ugrave",
+        "Yacute",
+        "Ydieresis",
+        "Zcaron",
+        "aacute",
+        "acircumflex",
+        "adieresis",
+        "agrave",
+        "aring",
+        "atilde",
+        "ccedilla",
+        "eacute",
+        "ecircumflex",
+        "edieresis",
+        "egrave",
+        "iacute",
+        "icircumflex",
+        "idieresis",
+        "igrave",
+        "ntilde",
+        "oacute",
+        "ocircumflex",
+        "odieresis",
+        "ograve",
+        "otilde",
+        "scaron",
+        "uacute",
+        "ucircumflex",
+        "udieresis",
+        "ugrave",
+        "yacute",
+        "ydieresis",
+        "zcaron",
+        "exclamsmall",
+        "Hungarumlautsmall",
+        "dollaroldstyle",
+        "dollarsuperior",
+        "ampersandsmall",
+        "Acutesmall",
+        "parenleftsuperior",
+        "parenrightsuperior",
+        "266 ff",
+        "onedotenleader",
+        "zerooldstyle",
+        "oneoldstyle",
+        "twooldstyle",
+        "threeoldstyle",
+        "fouroldstyle",
+        "fiveoldstyle",
+        "sixoldstyle",
+        "sevenoldstyle",
+        "eightoldstyle",
+        "nineoldstyle",
+        "commasuperior",
+        "threequartersemdash",
+        "periodsuperior",
+        "questionsmall",
+        "asuperior",
+        "bsuperior",
+        "centsuperior",
+        "dsuperior",
+        "esuperior",
+        "isuperior",
+        "lsuperior",
+        "msuperior",
+        "nsuperior",
+        "osuperior",
+        "rsuperior",
+        "ssuperior",
+        "tsuperior",
+        "ff",
+        "ffi",
+        "ffl",
+        "parenleftinferior",
+        "parenrightinferior",
+        "Circumflexsmall",
+        "hyphensuperior",
+        "Gravesmall",
+        "Asmall",
+        "Bsmall",
+        "Csmall",
+        "Dsmall",
+        "Esmall",
+        "Fsmall",
+        "Gsmall",
+        "Hsmall",
+        "Ismall",
+        "Jsmall",
+        "Ksmall",
+        "Lsmall",
+        "Msmall",
+        "Nsmall",
+        "Osmall",
+        "Psmall",
+        "Qsmall",
+        "Rsmall",
+        "Ssmall",
+        "Tsmall",
+        "Usmall",
+        "Vsmall",
+        "Wsmall",
+        "Xsmall",
+        "Ysmall",
+        "Zsmall",
+        "colonmonetary",
+        "onefitted",
+        "rupiah",
+        "Tildesmall",
+        "exclamdownsmall",
+        "centoldstyle",
+        "Lslashsmall",
+        "Scaronsmall",
+        "Zcaronsmall",
+        "Dieresissmall",
+        "Brevesmall",
+        "Caronsmall",
+        "Dotaccentsmall",
+        "Macronsmall",
+        "figuredash",
+        "hypheninferior",
+        "Ogoneksmall",
+        "Ringsmall",
+        "Cedillasmall",
+        "questiondownsmall",
+        "oneeighth",
+        "threeeighths",
+        "fiveeighths",
+        "seveneighths",
+        "onethird",
+        "twothirds",
+        "zerosuperior",
+        "foursuperior",
+        "fivesuperior",
+        "sixsuperior",
+        "sevensuperior",
+        "eightsuperior",
+        "ninesuperior",
+        "zeroinferior",
+        "oneinferior",
+        "twoinferior",
+        "threeinferior",
+        "fourinferior",
+        "fiveinferior",
+        "sixinferior",
+        "seveninferior",
+        "eightinferior",
+        "nineinferior",
+        "centinferior",
+        "dollarinferior",
+        "periodinferior",
+        "commainferior",
+        "Agravesmall",
+        "Aacutesmall",
+        "Acircumflexsmall",
+        "Atildesmall",
+        "Adieresissmall",
+        "Aringsmall",
+        "AEsmall",
+        "Ccedillasmall",
+        "Egravesmall",
+        "Eacutesmall",
+        "Ecircumflexsmall",
+        "Edieresissmall",
+        "Igravesmall",
+        "Iacutesmall",
+        "Icircumflexsmall",
+        "Idieresissmall",
+        "Ethsmall",
+        "Ntildesmall",
+        "Ogravesmall",
+        "Oacutesmall",
+        "Ocircumflexsmall",
+        "Otildesmall",
+        "Odieresissmall",
+        "OEsmall",
+        "Oslashsmall",
+        "Ugravesmall",
+        "Uacutesmall",
+        "Ucircumflexsmall",
+        "Udieresissmall",
+        "Yacutesmall",
+        "Thornsmall",
+        "Ydieresissmall",
+        "001.000",
+        "001.001",
+        "001.002",
+        "001.003",
+        "Black",
+        "Bold",
+        "Book",
+        "Light",
+        "Medium",
+        "Regular",
+        "Roman",
+        "Semibold",
+    ];
+    TABLE.get(usize::from(sid)).copied()
+}
+
+/// Predefined CFF StandardEncoding (code -> SID).
+const CFF_STANDARD_ENCODING: [u16; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+    27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50,
+    51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74,
+    75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 96,
+    97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 0, 111, 112, 113, 114, 0,
+    115, 116, 117, 118, 119, 120, 121, 122, 0, 123, 0, 124, 125, 126, 127, 128, 129, 130, 131, 0,
+    132, 133, 134, 135, 136, 137, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 138, 0, 139,
+    0, 0, 0, 0, 140, 141, 142, 143, 0, 0, 0, 0, 0, 144, 0, 0, 0, 145, 0, 0, 146, 147, 148, 149, 0,
+    0, 0, 0,
+];
+
+fn lookup_cff_string<'a>(data: &'a [u8], strings: &CffIndex, sid: u16) -> Option<&'a str> {
+    if sid < 391 {
+        cff_std_string(sid)
+    } else {
+        let raw = strings.get(data, sid - 391)?;
+        core::str::from_utf8(raw).ok()
+    }
+}
+
+fn parse_cff_charset(data: &[u8], off: usize, n_glyphs: usize) -> Vec<u16> {
+    let mut sids = Vec::with_capacity(n_glyphs);
+    if n_glyphs == 0 {
+        return sids;
+    }
+    sids.push(0); // GID 0 is always .notdef (SID/CID 0)
+    if n_glyphs == 1 {
+        return sids;
+    }
+    match off {
+        0 => {
+            // ISOAdobe: SIDs 1..=228
+            for gid in 1..n_glyphs {
+                if gid <= 228 {
+                    sids.push(gid as u16);
+                } else {
+                    sids.push(0);
+                }
+            }
+            return sids;
+        }
+        1 => {
+            // Expert charset (compact subset fallback)
+            for gid in 1..n_glyphs {
+                sids.push(gid as u16);
+            }
+            return sids;
+        }
+        2 => {
+            // ExpertSubset charset (compact subset fallback)
+            for gid in 1..n_glyphs {
+                sids.push(gid as u16);
+            }
+            return sids;
+        }
+        _ => {}
+    }
+    let Some(&fmt) = data.get(off) else {
+        return sids;
+    };
+    let mut pos = off + 1;
+    match fmt {
+        0 => {
+            for _ in 1..n_glyphs {
+                let Some(sid) = read_u16_be(data, pos) else {
+                    break;
+                };
+                pos += 2;
+                sids.push(sid);
+            }
+        }
+        1 => {
+            while sids.len() < n_glyphs {
+                let (Some(first), Some(&n_left)) = (read_u16_be(data, pos), data.get(pos + 2))
+                else {
+                    break;
+                };
+                pos += 3;
+                let count = (usize::from(n_left) + 1).min(n_glyphs - sids.len());
+                for i in 0..count {
+                    sids.push(first.saturating_add(i as u16));
+                }
+            }
+        }
+        2 => {
+            while sids.len() < n_glyphs {
+                let (Some(first), Some(n_left)) =
+                    (read_u16_be(data, pos), read_u16_be(data, pos + 2))
+                else {
+                    break;
+                };
+                pos += 4;
+                let count = (usize::from(n_left) + 1).min(n_glyphs - sids.len());
+                for i in 0..count {
+                    sids.push(first.saturating_add(i as u16));
+                }
+            }
+        }
+        _ => {}
+    }
+    sids
+}
+
+fn parse_cff_encoding(
+    data: &[u8],
+    off: usize,
+    n_glyphs: usize,
+    charset: &[u16],
+) -> [Option<u16>; 256] {
+    let mut enc = [None; 256];
+    if off == 0 || off == 1 {
+        // Predefined StandardEncoding (0) / ExpertEncoding (1)
+        let mut sid_to_gid: Vec<(u16, u16)> = charset
+            .iter()
+            .enumerate()
+            .map(|(gid, &sid)| (sid, gid as u16))
+            .collect();
+        sid_to_gid.sort_by_key(|&(s, _)| s);
+        for (code, &sid) in CFF_STANDARD_ENCODING.iter().enumerate() {
+            if sid != 0
+                && let Ok(i) = sid_to_gid.binary_search_by_key(&sid, |&(s, _)| s)
+            {
+                enc[code] = Some(sid_to_gid[i].1);
+            }
+        }
+        return enc;
+    }
+    let Some(&raw_fmt) = data.get(off) else {
+        return enc;
+    };
+    let fmt = raw_fmt & 0x7F;
+    let has_suppl = (raw_fmt & 0x80) != 0;
+    let mut pos = off + 1;
+    match fmt {
+        0 => {
+            let Some(&n_codes) = data.get(pos) else {
+                return enc;
+            };
+            pos += 1;
+            let count = usize::from(n_codes).min(n_glyphs.saturating_sub(1));
+            for i in 0..count {
+                let Some(&code) = data.get(pos + i) else {
+                    break;
+                };
+                enc[usize::from(code)] = Some((i + 1) as u16);
+            }
+            pos += usize::from(n_codes);
+        }
+        1 => {
+            let Some(&n_ranges) = data.get(pos) else {
+                return enc;
+            };
+            pos += 1;
+            let mut gid = 1usize;
+            for _ in 0..usize::from(n_ranges) {
+                let (Some(&first), Some(&n_left)) = (data.get(pos), data.get(pos + 1)) else {
+                    break;
+                };
+                pos += 2;
+                for j in 0..=usize::from(n_left) {
+                    let c = usize::from(first) + j;
+                    if c < 256 && gid < n_glyphs {
+                        enc[c] = Some(gid as u16);
+                    }
+                    gid += 1;
+                }
+            }
+        }
+        _ => return enc,
+    }
+    if has_suppl && let Some(&n_sups) = data.get(pos) {
+        pos += 1;
+        let mut sid_to_gid: Vec<(u16, u16)> = charset
+            .iter()
+            .enumerate()
+            .map(|(gid, &sid)| (sid, gid as u16))
+            .collect();
+        sid_to_gid.sort_by_key(|&(s, _)| s);
+        for _ in 0..usize::from(n_sups) {
+            let (Some(&code), Some(sid)) = (data.get(pos), read_u16_be(data, pos + 1)) else {
+                break;
+            };
+            pos += 3;
+            if let Ok(i) = sid_to_gid.binary_search_by_key(&sid, |&(s, _)| s) {
+                enc[usize::from(code)] = Some(sid_to_gid[i].1);
+            }
+        }
+    }
+    enc
 }
 
 impl CffFont {
@@ -1194,15 +2277,51 @@ impl CffFont {
         let top_dict = top_dicts
             .get(bytes, 0)
             .ok_or(PdfError::InvalidFont("missing cff top dict"))?;
-        let (_strings, pos) = CffIndex::parse(bytes, pos)?;
+        let (strings, pos) = CffIndex::parse(bytes, pos)?;
         let (global_subrs, _pos) = CffIndex::parse(bytes, pos)?;
 
         let top_vals = parse_cff_dict(top_dict, false)?;
+        let font_matrix = top_vals
+            .font_matrix
+            .unwrap_or([0.001, 0.0, 0.0, 0.001, 0.0, 0.0]);
         let units_per_em = top_vals.units_per_em.unwrap_or(1000.0);
         let cs_off = top_vals
             .charstrings_off
             .ok_or(PdfError::InvalidFont("cff missing CharStrings"))?;
         let (charstrings, _) = CffIndex::parse(bytes, cs_off)?;
+        let n_glyphs = usize::from(charstrings.count);
+
+        let charset_sids = parse_cff_charset(bytes, top_vals.charset_off.unwrap_or(0), n_glyphs);
+        let mut name_to_gid = Vec::new();
+        let mut cid_to_gid = Vec::new();
+        if top_vals.is_cid {
+            cid_to_gid.reserve(charset_sids.len());
+            for (gid, &cid) in charset_sids.iter().enumerate() {
+                cid_to_gid.push((cid, gid as u16));
+            }
+            cid_to_gid.sort_by_key(|&(c, _)| c);
+            cid_to_gid.dedup_by_key(|e| e.0);
+        } else {
+            name_to_gid.reserve(charset_sids.len());
+            for (gid, &sid) in charset_sids.iter().enumerate() {
+                if let Some(name) = lookup_cff_string(bytes, &strings, sid) {
+                    name_to_gid.push((name.to_owned(), gid as u16));
+                }
+            }
+            name_to_gid.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            name_to_gid.dedup_by(|a, b| a.0 == b.0);
+        }
+
+        let encoding = if top_vals.is_cid {
+            [None; 256]
+        } else {
+            parse_cff_encoding(
+                bytes,
+                top_vals.encoding_off.unwrap_or(0),
+                n_glyphs,
+                &charset_sids,
+            )
+        };
 
         let mut local_subrs = CffIndex::default();
         let mut default_width_x = 0.0f32;
@@ -1234,6 +2353,13 @@ impl CffFont {
             charstrings,
             global_subrs,
             local_subrs,
+            strings,
+            name_to_gid,
+            cid_to_gid,
+            encoding,
+            is_cid: top_vals.is_cid,
+            has_custom_charset: top_vals.charset_off.is_some(),
+            font_matrix,
             units_per_em,
             default_width_x,
             nominal_width_x,
@@ -1244,6 +2370,48 @@ impl CffFont {
     #[inline]
     pub const fn num_glyphs(&self) -> u16 {
         self.charstrings.count
+    }
+
+    /// Returns `true` if this is a CID-keyed CFF font (`ROS` operator present).
+    #[inline]
+    pub const fn is_cid(&self) -> bool {
+        self.is_cid
+    }
+
+    /// Returns `true` if the CFF Top DICT specified an explicit charset offset.
+    #[inline]
+    pub const fn has_custom_charset(&self) -> bool {
+        self.has_custom_charset
+    }
+
+    /// Returns unitsPerEm computed from `FontMatrix` (default 1000.0).
+    #[inline]
+    pub const fn units_per_em(&self) -> f32 {
+        self.units_per_em
+    }
+
+    /// Looks up a glyph ID by PostScript glyph name in the CFF charset.
+    #[inline]
+    pub fn gid_by_name(&self, name: &str) -> Option<u16> {
+        self.name_to_gid
+            .binary_search_by(|(n, _)| n.as_str().cmp(name))
+            .ok()
+            .map(|i| self.name_to_gid[i].1)
+    }
+
+    /// Looks up a glyph ID by CID in a CID-keyed CFF font.
+    #[inline]
+    pub fn gid_by_cid(&self, cid: u16) -> Option<u16> {
+        self.cid_to_gid
+            .binary_search_by_key(&cid, |&(c, _)| c)
+            .ok()
+            .map(|i| self.cid_to_gid[i].1)
+    }
+
+    /// Looks up a glyph ID by character code in the CFF internal `Encoding`.
+    #[inline]
+    pub fn gid_by_code(&self, code: u8) -> Option<u16> {
+        self.encoding[usize::from(code)]
     }
 
     /// Executes the Type 2 CharString for `gid`, populating `out`.
@@ -1268,6 +2436,7 @@ impl CffFont {
             width: self.default_width_x,
             in_subpath: false,
             finished: false,
+            ops: 0,
         };
         if !vm.exec(cs, 0, out) {
             return false;
@@ -1322,6 +2491,20 @@ fn parse_cff_dict(dict: &[u8], is_private: bool) -> Result<CffDictValues, PdfErr
                 }
             } else {
                 match op {
+                    15 => {
+                        if let Some(&v) = args.first()
+                            && v >= 0.0
+                        {
+                            out.charset_off = Some(v as usize);
+                        }
+                    }
+                    16 => {
+                        if let Some(&v) = args.first()
+                            && v >= 0.0
+                        {
+                            out.encoding_off = Some(v as usize);
+                        }
+                    }
                     17 => {
                         if let Some(&v) = args.first()
                             && v >= 0.0
@@ -1334,11 +2517,44 @@ fn parse_cff_dict(dict: &[u8], is_private: bool) -> Result<CffDictValues, PdfErr
                             out.private_range = Some((args[0] as usize, args[1] as usize));
                         }
                     }
+                    0x0C07 if args.len() >= 6 => {
+                        let m = [
+                            args[0] as f32,
+                            args[1] as f32,
+                            args[2] as f32,
+                            args[3] as f32,
+                            args[4] as f32,
+                            args[5] as f32,
+                        ];
+                        if m.iter().all(|v| v.is_finite()) {
+                            out.font_matrix = Some(m);
+                            if m[0].abs() > 1e-9 {
+                                let raw_upm = 1.0 / m[0].abs();
+                                if raw_upm.is_finite() && raw_upm > 0.0 {
+                                    let upm = if (raw_upm - raw_upm.round()).abs() < 1e-2 {
+                                        raw_upm.round()
+                                    } else {
+                                        raw_upm
+                                    };
+                                    out.units_per_em = Some(upm);
+                                }
+                            }
+                        }
+                    }
                     0x0C07 if !args.is_empty() && args[0].abs() > 1e-9 => {
-                        let upm = (1.0 / args[0].abs()) as f32;
-                        if upm.is_finite() && upm > 0.0 {
+                        let raw_upm = (1.0 / args[0].abs()) as f32;
+                        if raw_upm.is_finite() && raw_upm > 0.0 {
+                            let upm = if (raw_upm - raw_upm.round()).abs() < 1e-2 {
+                                raw_upm.round()
+                            } else {
+                                raw_upm
+                            };
                             out.units_per_em = Some(upm);
                         }
+                    }
+                    0x0C1E => {
+                        // ROS (12 30): marks CID-keyed CFF font
+                        out.is_cid = true;
                     }
                     _ => {}
                 }
@@ -1523,6 +2739,7 @@ struct Type2Vm<'a> {
     width: f32,
     in_subpath: bool,
     finished: bool,
+    ops: usize,
 }
 
 impl Type2Vm<'_> {
@@ -1575,6 +2792,10 @@ impl Type2Vm<'_> {
     fn exec(&mut self, code: &[u8], depth: usize, out: &mut GlyphOutline) -> bool {
         let mut ip = 0usize;
         while ip < code.len() {
+            self.ops = self.ops.saturating_add(1);
+            if self.ops > MAX_CFF_OPS || out.segs.len() >= MAX_GLYPH_SEGMENTS {
+                return false;
+            }
             let b0 = code[ip];
             if b0 >= 32 || b0 == 28 {
                 let val = if b0 == 28 {
@@ -1651,6 +2872,9 @@ impl Type2Vm<'_> {
                     let Some(subr) = index.get(&self.cff.data, uidx) else {
                         return false;
                     };
+                    if self.ops > MAX_CFF_OPS || out.segs.len() >= MAX_GLYPH_SEGMENTS {
+                        return false;
+                    }
                     if !self.exec(subr, depth + 1, out) {
                         return false;
                     }
@@ -1905,6 +3129,933 @@ impl Type2Vm<'_> {
             }
             _ => {}
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3B. Adobe Type 1 Font Parser (PFB / Length1+Length2 / PFA + eexec)
+// ---------------------------------------------------------------------------
+
+const MAX_TYPE1_OPS: usize = 16_384;
+const MAX_TYPE1_SUBRS: usize = 4096;
+const MAX_TYPE1_GLYPHS: usize = 8192;
+
+/// Zero-dependency Adobe Type 1 (`/FontFile`) font parser with `eexec` decryption
+/// and Type 1 CharString interpreter.
+#[derive(Debug, Clone)]
+pub struct Type1Font {
+    pub font_matrix: [f32; 6],
+    pub units_per_em: f32,
+    encoding: Vec<(u8, String)>,
+    subrs: Vec<Vec<u8>>,
+    charstrings: Vec<(String, Vec<u8>)>, // sorted by glyph name
+}
+
+fn type1_decrypt(src: &[u8], mut r: u16, skip: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len().saturating_sub(skip));
+    for (i, &cipher) in src.iter().enumerate() {
+        let plain = cipher ^ ((r >> 8) as u8);
+        r = u16::from(cipher)
+            .wrapping_add(r)
+            .wrapping_mul(52845)
+            .wrapping_add(22719);
+        if i >= skip {
+            out.push(plain);
+        }
+    }
+    out
+}
+
+fn parse_pfb_segments(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if bytes.len() < 6 || bytes[0] != 0x80 || (bytes[1] != 1 && bytes[1] != 2) {
+        return None;
+    }
+    let mut ascii_part = Vec::new();
+    let mut bin_part = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos] != 0x80 {
+            break;
+        }
+        let seg_type = *bytes.get(pos + 1)?;
+        if seg_type == 3 {
+            break;
+        }
+        let seg_len = u32::from_le_bytes([
+            *bytes.get(pos + 2)?,
+            *bytes.get(pos + 3)?,
+            *bytes.get(pos + 4)?,
+            *bytes.get(pos + 5)?,
+        ]) as usize;
+        pos += 6;
+        let end = pos.checked_add(seg_len).filter(|&e| e <= bytes.len())?;
+        let chunk = &bytes[pos..end];
+        if seg_type == 1 {
+            ascii_part.extend_from_slice(chunk);
+        } else if seg_type == 2 {
+            bin_part.extend_from_slice(chunk);
+        }
+        pos = end;
+    }
+    Some((ascii_part, bin_part))
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn is_hex_byte(b: u8) -> bool {
+    b.is_ascii_hexdigit()
+}
+
+fn decode_pfa_hex(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len() / 2);
+    let mut hi: Option<u8> = None;
+    for &b in src {
+        if crate::simd_lexer::is_pdf_ws(b) {
+            continue;
+        }
+        let Ok(nib) = hex_nibble(b) else {
+            break;
+        };
+        if let Some(h) = hi.take() {
+            out.push((h << 4) | nib);
+        } else {
+            hi = Some(nib);
+        }
+    }
+    out
+}
+
+fn parse_type1_number(tok: &[u8]) -> Option<f32> {
+    core::str::from_utf8(tok)
+        .ok()?
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+}
+
+fn parse_type1_header_matrix(ascii: &[u8]) -> ([f32; 6], f32) {
+    let mut m = [0.001f32, 0.0, 0.0, 0.001, 0.0, 0.0];
+    if let Some(pos) = find_bytes(ascii, b"/FontMatrix") {
+        let rest = &ascii[pos + 11..];
+        let Some(open) = rest.iter().position(|&b| b == b'[' || b == b'{') else {
+            return (m, 1000.0);
+        };
+        let rest = &rest[open + 1..];
+        let Some(close) = rest.iter().position(|&b| b == b']' || b == b'}') else {
+            return (m, 1000.0);
+        };
+        let mut vals = [0.0f32; 6];
+        let mut count = 0usize;
+        for part in rest[..close].split(|&b| crate::simd_lexer::is_pdf_ws(b)) {
+            if part.is_empty() {
+                continue;
+            }
+            if count < 6
+                && let Some(v) = parse_type1_number(part)
+            {
+                vals[count] = v;
+                count += 1;
+            }
+        }
+        if count == 6 && vals[0].abs() > 1e-9 {
+            m = vals;
+        }
+    }
+    let raw_upm = (1.0 / m[0].abs()).max(1.0);
+    let upm = if raw_upm.is_finite() {
+        if (raw_upm - raw_upm.round()).abs() < 1e-2 {
+            raw_upm.round()
+        } else {
+            raw_upm
+        }
+    } else {
+        1000.0
+    };
+    (m, upm)
+}
+
+fn parse_type1_encoding(ascii: &[u8]) -> Vec<(u8, String)> {
+    let mut enc: Vec<(u8, String)> = Vec::new();
+    let Some(pos) = find_bytes(ascii, b"/Encoding") else {
+        return enc;
+    };
+    let tail = &ascii[pos + 9..ascii.len().min(pos + 65536)];
+    if let Some(std_pos) = tail
+        .iter()
+        .position(|&b| !crate::simd_lexer::is_pdf_ws(b))
+        .map(|i| &tail[i..])
+        && std_pos.starts_with(b"StandardEncoding")
+    {
+        for code in 0u8..=255 {
+            if let Some(name) = standard_code_to_name(code) {
+                enc.push((code, name.to_owned()));
+            }
+        }
+        return enc;
+    }
+    // Parse `dup <code> /<name> put`
+    let limit = find_bytes(tail, b"def").unwrap_or(tail.len());
+    let slice = &tail[..limit];
+    let mut tokens: Vec<&[u8]> = Vec::new();
+    let mut i = 0usize;
+    while i < slice.len() {
+        while i < slice.len() && crate::simd_lexer::is_pdf_ws(slice[i]) {
+            i += 1;
+        }
+        if i >= slice.len() {
+            break;
+        }
+        if slice[i] == b'%' {
+            while i < slice.len() && slice[i] != b'\n' && slice[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        let start = i;
+        while i < slice.len() && !crate::simd_lexer::is_pdf_ws(slice[i]) {
+            i += 1;
+        }
+        tokens.push(&slice[start..i]);
+    }
+    let mut ti = 0usize;
+    while ti + 3 < tokens.len() {
+        if tokens[ti] == b"dup"
+            && tokens[ti + 3] == b"put"
+            && let Ok(code_str) = core::str::from_utf8(tokens[ti + 1])
+            && let Ok(code_u) = code_str.parse::<u16>()
+            && code_u < 256
+            && let Some(name_bytes) = tokens[ti + 2].strip_prefix(b"/")
+            && let Ok(name) = core::str::from_utf8(name_bytes)
+        {
+            enc.push((code_u as u8, name.to_owned()));
+            ti += 4;
+            continue;
+        }
+        ti += 1;
+    }
+    enc.sort_by_key(|&(c, _)| c);
+    enc.dedup_by_key(|e| e.0);
+    enc
+}
+
+fn parse_type1_len_iv(priv_data: &[u8]) -> usize {
+    let Some(pos) = find_bytes(priv_data, b"/lenIV") else {
+        return 4;
+    };
+    let rest = &priv_data[pos + 6..];
+    let Some(start) = rest.iter().position(|&b| !crate::simd_lexer::is_pdf_ws(b)) else {
+        return 4;
+    };
+    let mut end = start;
+    while end < rest.len() && (rest[end].is_ascii_digit() || rest[end] == b'-') {
+        end += 1;
+    }
+    if let Ok(s) = core::str::from_utf8(&rest[start..end])
+        && let Ok(v) = s.parse::<i32>()
+    {
+        return if v < 0 { 0 } else { (v as usize).min(16) };
+    }
+    4
+}
+
+fn parse_type1_len_iv_raw(priv_data: &[u8]) -> i32 {
+    let Some(pos) = find_bytes(priv_data, b"/lenIV") else {
+        return 4;
+    };
+    let rest = &priv_data[pos + 6..];
+    let Some(start) = rest.iter().position(|&b| !crate::simd_lexer::is_pdf_ws(b)) else {
+        return 4;
+    };
+    let mut end = start;
+    while end < rest.len() && (rest[end].is_ascii_digit() || rest[end] == b'-') {
+        end += 1;
+    }
+    if let Ok(s) = core::str::from_utf8(&rest[start..end])
+        && let Ok(v) = s.parse::<i32>()
+    {
+        return v;
+    }
+    4
+}
+
+fn skip_ws_ps(data: &[u8], mut pos: usize) -> usize {
+    while pos < data.len() && crate::simd_lexer::is_pdf_ws(data[pos]) {
+        pos += 1;
+    }
+    pos
+}
+
+fn read_ps_token(data: &[u8], mut pos: usize) -> Option<(&[u8], usize)> {
+    pos = skip_ws_ps(data, pos);
+    if pos >= data.len() {
+        return None;
+    }
+    let start = pos;
+    while pos < data.len() && !crate::simd_lexer::is_pdf_ws(data[pos]) {
+        pos += 1;
+    }
+    Some((&data[start..pos], pos))
+}
+
+fn parse_type1_subrs(priv_data: &[u8], len_iv_raw: i32) -> Vec<Vec<u8>> {
+    let mut subrs: Vec<Vec<u8>> = Vec::new();
+    let Some(pos) = find_bytes(priv_data, b"/Subrs") else {
+        return subrs;
+    };
+    let mut cur = pos + 6;
+    let Some((count_tok, next)) = read_ps_token(priv_data, cur) else {
+        return subrs;
+    };
+    cur = next;
+    let Ok(count_s) = core::str::from_utf8(count_tok) else {
+        return subrs;
+    };
+    let Ok(count) = count_s.parse::<usize>() else {
+        return subrs;
+    };
+    let cap = count.min(MAX_TYPE1_SUBRS);
+    subrs.resize_with(cap, Vec::new);
+
+    // Expect `array`
+    if let Some((arr_tok, next)) = read_ps_token(priv_data, cur)
+        && arr_tok == b"array"
+    {
+        cur = next;
+    }
+
+    let len_iv = if len_iv_raw < 0 {
+        0
+    } else {
+        (len_iv_raw as usize).min(16)
+    };
+    let mut parsed = 0usize;
+    while cur < priv_data.len() && parsed < MAX_TYPE1_SUBRS {
+        let Some((tok, next)) = read_ps_token(priv_data, cur) else {
+            break;
+        };
+        if tok == b"ND" || tok == b"|-" || tok == b"def" || tok == b"noaccess" || tok == b"readonly"
+        {
+            break;
+        }
+        if tok != b"dup" {
+            cur = next;
+            continue;
+        }
+        cur = next;
+        let Some((idx_tok, n1)) = read_ps_token(priv_data, cur) else {
+            break;
+        };
+        let Some((len_tok, n2)) = read_ps_token(priv_data, n1) else {
+            break;
+        };
+        let Some((rd_tok, n3)) = read_ps_token(priv_data, n2) else {
+            break;
+        };
+        let (Ok(idx_s), Ok(len_s)) = (core::str::from_utf8(idx_tok), core::str::from_utf8(len_tok))
+        else {
+            cur = n3;
+            continue;
+        };
+        let (Ok(idx), Ok(byte_len)) = (idx_s.parse::<usize>(), len_s.parse::<usize>()) else {
+            cur = n3;
+            continue;
+        };
+        if rd_tok != b"RD" && rd_tok != b"-|" {
+            cur = n3;
+            continue;
+        }
+        // Binary data starts immediately after the single whitespace following RD / -|
+        let bin_start = if n3 < priv_data.len() { n3 + 1 } else { break };
+        let Some(bin_end) = bin_start
+            .checked_add(byte_len)
+            .filter(|&e| e <= priv_data.len())
+        else {
+            break;
+        };
+        let raw = &priv_data[bin_start..bin_end];
+        let decrypted = if len_iv_raw < 0 {
+            raw.to_vec()
+        } else {
+            type1_decrypt(raw, 4330, len_iv)
+        };
+        if idx < subrs.len() {
+            subrs[idx] = decrypted;
+        }
+        cur = bin_end;
+        parsed += 1;
+        // Skip trailing NP / |
+        if let Some((np_tok, n4)) = read_ps_token(priv_data, cur)
+            && (np_tok == b"NP" || np_tok == b"|" || np_tok == b"noaccess")
+        {
+            cur = n4;
+        }
+    }
+    subrs
+}
+
+fn parse_type1_charstrings(priv_data: &[u8], len_iv_raw: i32) -> Vec<(String, Vec<u8>)> {
+    let mut glyphs: Vec<(String, Vec<u8>)> = Vec::new();
+    let Some(pos) = find_bytes(priv_data, b"/CharStrings") else {
+        return glyphs;
+    };
+    let Some(begin_rel) = find_bytes(&priv_data[pos..], b"begin") else {
+        return glyphs;
+    };
+    let mut cur = pos + begin_rel + 5;
+    let len_iv = if len_iv_raw < 0 {
+        0
+    } else {
+        (len_iv_raw as usize).min(16)
+    };
+
+    while cur < priv_data.len() && glyphs.len() < MAX_TYPE1_GLYPHS {
+        let Some((name_tok, n1)) = read_ps_token(priv_data, cur) else {
+            break;
+        };
+        if name_tok == b"end" {
+            break;
+        }
+        let Some(name_bytes) = name_tok.strip_prefix(b"/") else {
+            cur = n1;
+            continue;
+        };
+        let Some((len_tok, n2)) = read_ps_token(priv_data, n1) else {
+            break;
+        };
+        let Some((rd_tok, n3)) = read_ps_token(priv_data, n2) else {
+            break;
+        };
+        let Ok(len_s) = core::str::from_utf8(len_tok) else {
+            cur = n3;
+            continue;
+        };
+        let Ok(byte_len) = len_s.parse::<usize>() else {
+            cur = n3;
+            continue;
+        };
+        if rd_tok != b"RD" && rd_tok != b"-|" {
+            cur = n3;
+            continue;
+        }
+        let bin_start = if n3 < priv_data.len() { n3 + 1 } else { break };
+        let Some(bin_end) = bin_start
+            .checked_add(byte_len)
+            .filter(|&e| e <= priv_data.len())
+        else {
+            break;
+        };
+        let raw = &priv_data[bin_start..bin_end];
+        let decrypted = if len_iv_raw < 0 {
+            raw.to_vec()
+        } else {
+            type1_decrypt(raw, 4330, len_iv)
+        };
+        if let Ok(name) = core::str::from_utf8(name_bytes) {
+            glyphs.push((name.to_owned(), decrypted));
+        }
+        cur = bin_end;
+        // Skip trailing ND / |-
+        if let Some((nd_tok, n4)) = read_ps_token(priv_data, cur)
+            && (nd_tok == b"ND" || nd_tok == b"|-")
+        {
+            cur = n4;
+        }
+    }
+    glyphs.sort_by(|a, b| a.0.cmp(&b.0));
+    glyphs.dedup_by(|a, b| a.0 == b.0);
+    glyphs
+}
+
+impl Type1Font {
+    /// Parses a Type 1 font stream (PFB, raw binary with `length1`/`length2`, or PFA hex).
+    #[inline(never)]
+    pub fn parse(
+        bytes: &[u8],
+        length1: Option<usize>,
+        length2: Option<usize>,
+    ) -> Result<Self, PdfError> {
+        let (ascii_part, encrypted_part) = if let Some((a, b)) = parse_pfb_segments(bytes) {
+            (a, b)
+        } else if let Some(l1) = length1
+            && l1 <= bytes.len()
+        {
+            let a = bytes[..l1].to_vec();
+            let enc_end = length2
+                .and_then(|l2| l1.checked_add(l2))
+                .map(|e| e.min(bytes.len()))
+                .unwrap_or(bytes.len());
+            let mut enc_raw = &bytes[l1..enc_end];
+            // Check if the eexec segment is ASCII hex (PFA)
+            let trimmed = skip_ws_ps(enc_raw, 0);
+            enc_raw = &enc_raw[trimmed..];
+            let sample = &enc_raw[..enc_raw.len().min(16)];
+            let b = if !sample.is_empty() && sample.iter().all(|&c| is_hex_byte(c)) {
+                decode_pfa_hex(enc_raw)
+            } else {
+                enc_raw.to_vec()
+            };
+            (a, b)
+        } else if let Some(ee_pos) = find_bytes(bytes, b"eexec") {
+            let a = bytes[..ee_pos].to_vec();
+            let after_ee = skip_ws_ps(bytes, ee_pos + 5);
+            let enc_raw = &bytes[after_ee..];
+            let sample = &enc_raw[..enc_raw.len().min(16)];
+            let b = if !sample.is_empty() && sample.iter().all(|&c| is_hex_byte(c)) {
+                decode_pfa_hex(enc_raw)
+            } else {
+                enc_raw.to_vec()
+            };
+            (a, b)
+        } else {
+            return Err(PdfError::InvalidFont("type1 missing eexec"));
+        };
+
+        if encrypted_part.len() < 4 {
+            return Err(PdfError::InvalidFont("type1 eexec too short"));
+        }
+        let (font_matrix, units_per_em) = parse_type1_header_matrix(&ascii_part);
+        let encoding = parse_type1_encoding(&ascii_part);
+        let priv_data = type1_decrypt(&encrypted_part, 55665, 4);
+        let len_iv_raw = parse_type1_len_iv_raw(&priv_data);
+        let _ = parse_type1_len_iv(&priv_data);
+        let subrs = parse_type1_subrs(&priv_data, len_iv_raw);
+        let charstrings = parse_type1_charstrings(&priv_data, len_iv_raw);
+        if charstrings.is_empty() {
+            return Err(PdfError::InvalidFont("type1 empty CharStrings"));
+        }
+
+        Ok(Self {
+            font_matrix,
+            units_per_em,
+            encoding,
+            subrs,
+            charstrings,
+        })
+    }
+
+    #[inline]
+    pub const fn units_per_em(&self) -> f32 {
+        self.units_per_em
+    }
+
+    #[inline]
+    pub fn gid_by_name(&self, name: &str) -> Option<u16> {
+        self.charstrings
+            .binary_search_by(|(n, _)| n.as_str().cmp(name))
+            .ok()
+            .and_then(|i| u16::try_from(i).ok())
+    }
+
+    #[inline]
+    pub fn gid_by_code(&self, code: u8) -> Option<u16> {
+        let idx = self
+            .encoding
+            .binary_search_by_key(&code, |&(c, _)| c)
+            .ok()?;
+        self.gid_by_name(&self.encoding[idx].1)
+    }
+
+    pub fn advance_units(&self, gid: u16) -> f32 {
+        let mut out = GlyphOutline::default();
+        if self.glyph_outline(gid, &mut out) {
+            out.advance_units
+        } else {
+            self.units_per_em * 0.5
+        }
+    }
+
+    /// Executes the Type 1 CharString for `gid`, populating `out`.
+    pub fn glyph_outline(&self, gid: u16, out: &mut GlyphOutline) -> bool {
+        out.segs.clear();
+        out.units_per_em = self.units_per_em;
+        out.advance_units = 0.0;
+        out.bbox = [0.0; 4];
+
+        let Some((_, cs)) = self.charstrings.get(usize::from(gid)) else {
+            return false;
+        };
+        let mut vm = Type1Vm {
+            font: self,
+            stack: [0.0; MAX_CS_STACK],
+            sp: 0,
+            ps_stack: [0.0; 16],
+            ps_sp: 0,
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            in_subpath: false,
+            finished: false,
+            ops: 0,
+        };
+        if !vm.exec(cs, 0, out) {
+            return false;
+        }
+        if vm.in_subpath {
+            out.segs.push(OutlineSeg::Close);
+        }
+        out.advance_units = vm.width;
+        true
+    }
+}
+
+struct Type1Vm<'a> {
+    font: &'a Type1Font,
+    stack: [f32; MAX_CS_STACK],
+    sp: usize,
+    ps_stack: [f32; 16],
+    ps_sp: usize,
+    x: f32,
+    y: f32,
+    width: f32,
+    in_subpath: bool,
+    finished: bool,
+    ops: usize,
+}
+
+impl Type1Vm<'_> {
+    #[inline]
+    fn push(&mut self, v: f32) -> bool {
+        if self.sp >= MAX_CS_STACK || !v.is_finite() {
+            return false;
+        }
+        self.stack[self.sp] = v;
+        self.sp += 1;
+        true
+    }
+
+    #[inline]
+    fn close_if_open(&mut self, out: &mut GlyphOutline) {
+        if self.in_subpath {
+            out.segs.push(OutlineSeg::Close);
+            self.in_subpath = false;
+        }
+    }
+
+    #[inline(never)]
+    fn exec(&mut self, code: &[u8], depth: usize, out: &mut GlyphOutline) -> bool {
+        let mut ip = 0usize;
+        while ip < code.len() {
+            self.ops += 1;
+            if self.ops > MAX_TYPE1_OPS || out.segs.len() >= MAX_GLYPH_SEGMENTS {
+                return false;
+            }
+            let b0 = code[ip];
+            if b0 >= 32 {
+                let val = if b0 <= 246 {
+                    ip += 1;
+                    (i32::from(b0) - 139) as f32
+                } else if b0 <= 250 {
+                    let Some(&b1) = code.get(ip + 1) else {
+                        return false;
+                    };
+                    ip += 2;
+                    ((i32::from(b0) - 247) * 256 + i32::from(b1) + 108) as f32
+                } else if b0 <= 254 {
+                    let Some(&b1) = code.get(ip + 1) else {
+                        return false;
+                    };
+                    ip += 2;
+                    (-((i32::from(b0) - 251) * 256) - i32::from(b1) - 108) as f32
+                } else {
+                    // b0 == 255: 32-bit signed integer in Type 1
+                    let Some(v) = read_i32_be(code, ip + 1) else {
+                        return false;
+                    };
+                    ip += 5;
+                    v as f32
+                };
+                if !self.push(val) {
+                    return false;
+                }
+                continue;
+            }
+
+            ip += 1;
+            match b0 {
+                1 | 3 => self.sp = 0, // hstem, vstem
+                4 => {
+                    // vmoveto
+                    if self.sp < 1 {
+                        return false;
+                    }
+                    self.y += self.stack[0];
+                    out.segs.push(OutlineSeg::MoveTo(self.x, self.y));
+                    self.in_subpath = true;
+                    self.sp = 0;
+                }
+                5 => {
+                    // rlineto
+                    if self.sp < 2 {
+                        return false;
+                    }
+                    self.x += self.stack[0];
+                    self.y += self.stack[1];
+                    out.segs.push(OutlineSeg::LineTo(self.x, self.y));
+                    self.sp = 0;
+                }
+                6 => {
+                    // hlineto
+                    if self.sp < 1 {
+                        return false;
+                    }
+                    self.x += self.stack[0];
+                    out.segs.push(OutlineSeg::LineTo(self.x, self.y));
+                    self.sp = 0;
+                }
+                7 => {
+                    // vlineto
+                    if self.sp < 1 {
+                        return false;
+                    }
+                    self.y += self.stack[0];
+                    out.segs.push(OutlineSeg::LineTo(self.x, self.y));
+                    self.sp = 0;
+                }
+                8 => {
+                    // rrcurveto
+                    if self.sp < 6 {
+                        return false;
+                    }
+                    let c1x = self.x + self.stack[0];
+                    let c1y = self.y + self.stack[1];
+                    let c2x = c1x + self.stack[2];
+                    let c2y = c1y + self.stack[3];
+                    let px = c2x + self.stack[4];
+                    let py = c2y + self.stack[5];
+                    out.segs
+                        .push(OutlineSeg::CubicTo(c1x, c1y, c2x, c2y, px, py));
+                    self.x = px;
+                    self.y = py;
+                    self.sp = 0;
+                }
+                9 => {
+                    // closepath
+                    self.close_if_open(out);
+                    self.sp = 0;
+                }
+                10 => {
+                    // callsubr
+                    if self.sp == 0 || depth >= MAX_SUBR_DEPTH {
+                        return false;
+                    }
+                    self.sp -= 1;
+                    let idx = self.stack[self.sp] as i32;
+                    if idx < 0 {
+                        return false;
+                    }
+                    let Some(subr) = self.font.subrs.get(idx as usize) else {
+                        return false;
+                    };
+                    if !self.exec(subr, depth + 1, out) {
+                        return false;
+                    }
+                    if self.finished {
+                        return true;
+                    }
+                }
+                11 => return true, // return
+                13 => {
+                    // hsbw: sbx wx
+                    if self.sp < 2 {
+                        return false;
+                    }
+                    self.x = self.stack[0];
+                    self.y = 0.0;
+                    self.width = self.stack[1];
+                    self.sp = 0;
+                }
+                14 => {
+                    // endchar
+                    self.sp = 0;
+                    self.finished = true;
+                    return true;
+                }
+                21 => {
+                    // rmoveto
+                    if self.sp < 2 {
+                        return false;
+                    }
+                    self.x += self.stack[0];
+                    self.y += self.stack[1];
+                    out.segs.push(OutlineSeg::MoveTo(self.x, self.y));
+                    self.in_subpath = true;
+                    self.sp = 0;
+                }
+                22 => {
+                    // hmoveto
+                    if self.sp < 1 {
+                        return false;
+                    }
+                    self.x += self.stack[0];
+                    out.segs.push(OutlineSeg::MoveTo(self.x, self.y));
+                    self.in_subpath = true;
+                    self.sp = 0;
+                }
+                30 => {
+                    // vhcurveto: dy1 dx2 dy2 dx3
+                    if self.sp < 4 {
+                        return false;
+                    }
+                    let c1x = self.x;
+                    let c1y = self.y + self.stack[0];
+                    let c2x = c1x + self.stack[1];
+                    let c2y = c1y + self.stack[2];
+                    let px = c2x + self.stack[3];
+                    let py = c2y;
+                    out.segs
+                        .push(OutlineSeg::CubicTo(c1x, c1y, c2x, c2y, px, py));
+                    self.x = px;
+                    self.y = py;
+                    self.sp = 0;
+                }
+                31 => {
+                    // hvcurveto: dx1 dx2 dy2 dy3
+                    if self.sp < 4 {
+                        return false;
+                    }
+                    let c1x = self.x + self.stack[0];
+                    let c1y = self.y;
+                    let c2x = c1x + self.stack[1];
+                    let c2y = c1y + self.stack[2];
+                    let px = c2x;
+                    let py = c2y + self.stack[3];
+                    out.segs
+                        .push(OutlineSeg::CubicTo(c1x, c1y, c2x, c2y, px, py));
+                    self.x = px;
+                    self.y = py;
+                    self.sp = 0;
+                }
+                12 => {
+                    let Some(&b1) = code.get(ip) else {
+                        return false;
+                    };
+                    ip += 1;
+                    match b1 {
+                        0 => self.sp = 0,     // dotsection
+                        1 | 2 => self.sp = 0, // vstem3, hstem3
+                        6 => {
+                            // seac: asb adx ady bchar achar
+                            if self.sp >= 5 && depth < MAX_SUBR_DEPTH {
+                                let asb = self.stack[0];
+                                let adx = self.stack[1];
+                                let ady = self.stack[2];
+                                let bchar = self.stack[3] as u8;
+                                let achar = self.stack[4] as u8;
+                                self.sp = 0;
+                                if let Some(bname) = standard_code_to_name(bchar)
+                                    && let Some(bgid) = self.font.gid_by_name(bname)
+                                    && let Some((_, bcs)) =
+                                        self.font.charstrings.get(usize::from(bgid))
+                                {
+                                    let _ = self.exec(bcs, depth + 1, out);
+                                    self.finished = false;
+                                }
+                                if let Some(aname) = standard_code_to_name(achar)
+                                    && let Some(agid) = self.font.gid_by_name(aname)
+                                    && let Some((_, acs)) =
+                                        self.font.charstrings.get(usize::from(agid))
+                                {
+                                    let saved_w = self.width;
+                                    let saved_seg = out.segs.len();
+                                    let _ = self.exec(acs, depth + 1, out);
+                                    self.width = saved_w;
+                                    let dx = adx - asb;
+                                    let dy = ady;
+                                    for seg in &mut out.segs[saved_seg..] {
+                                        match seg {
+                                            OutlineSeg::MoveTo(x, y) | OutlineSeg::LineTo(x, y) => {
+                                                *x += dx;
+                                                *y += dy;
+                                            }
+                                            OutlineSeg::QuadTo(cx, cy, x, y) => {
+                                                *cx += dx;
+                                                *cy += dy;
+                                                *x += dx;
+                                                *y += dy;
+                                            }
+                                            OutlineSeg::CubicTo(c1x, c1y, c2x, c2y, x, y) => {
+                                                *c1x += dx;
+                                                *c1y += dy;
+                                                *c2x += dx;
+                                                *c2y += dy;
+                                                *x += dx;
+                                                *y += dy;
+                                            }
+                                            OutlineSeg::Close => {}
+                                        }
+                                    }
+                                }
+                                self.finished = true;
+                                return true;
+                            }
+                            self.sp = 0;
+                        }
+                        7 => {
+                            // sbw: sbx sby wx wy
+                            if self.sp >= 4 {
+                                self.x = self.stack[0];
+                                self.y = self.stack[1];
+                                self.width = self.stack[2];
+                            }
+                            self.sp = 0;
+                        }
+                        12 => {
+                            // div: num1 num2 -> num1/num2
+                            if self.sp >= 2 {
+                                self.sp -= 1;
+                                let d = self.stack[self.sp];
+                                let n = self.stack[self.sp - 1];
+                                let q = if d.abs() > 1e-9 { n / d } else { 0.0 };
+                                self.stack[self.sp - 1] = if q.is_finite() { q } else { 0.0 };
+                            }
+                        }
+                        16 => {
+                            // callothersubr: arg1..argN n othersubr#
+                            if self.sp >= 2 {
+                                let nargs = (self.stack[self.sp - 2] as isize).max(0) as usize;
+                                let n = nargs.min(self.sp - 2);
+                                self.ps_sp = 0;
+                                for k in 0..n {
+                                    if self.ps_sp < self.ps_stack.len() {
+                                        self.ps_stack[self.ps_sp] = self.stack[self.sp - 3 - k];
+                                        self.ps_sp += 1;
+                                    }
+                                }
+                                self.sp = self.sp.saturating_sub(n + 2);
+                            } else {
+                                self.sp = 0;
+                            }
+                        }
+                        17 => {
+                            // pop
+                            let v = if self.ps_sp > 0 {
+                                self.ps_sp -= 1;
+                                self.ps_stack[self.ps_sp]
+                            } else {
+                                0.0
+                            };
+                            let _ = self.push(v);
+                        }
+                        33 => {
+                            // setcurrentpoint
+                            if self.sp >= 2 {
+                                self.x = self.stack[0];
+                                self.y = self.stack[1];
+                            }
+                            self.sp = 0;
+                        }
+                        _ => self.sp = 0,
+                    }
+                }
+                _ => self.sp = 0,
+            }
+        }
+        true
     }
 }
 
@@ -2343,6 +4494,1216 @@ fn increment_be_bytes(buf: &mut [u8]) {
 }
 
 // ---------------------------------------------------------------------------
+// 5B. AGL, PDF Encodings, Standard-14 Widths, Type 0 CidCMap & Metrics
+// ---------------------------------------------------------------------------
+
+/// Maps a PostScript glyph name to a Unicode scalar value using the Adobe Glyph List
+/// plus `uniXXXX` / `uXXXX` rules.
+pub fn agl_name_to_unicode(name: &str) -> Option<u32> {
+    if name.is_empty() || name == ".notdef" {
+        return None;
+    }
+    // Strip dot suffix (e.g., "A.sc" -> "A")
+    let base = name.split('.').next().unwrap_or(name);
+    if base.is_empty() {
+        return None;
+    }
+    // Single ASCII letter/digit fast path
+    if base.len() == 1 {
+        let b = base.as_bytes()[0];
+        if b.is_ascii_alphanumeric() {
+            return Some(u32::from(b));
+        }
+    }
+    // uniXXXX (single 4-hex BMP scalar)
+    if let Some(hex) = base.strip_prefix("uni")
+        && hex.len() >= 4
+        && hex.len() % 4 == 0
+        && let Ok(cp) = u32::from_str_radix(&hex[..4], 16)
+    {
+        return char::from_u32(cp).map(u32::from);
+    }
+    // uXXXX / uXXXXX / uXXXXXX
+    if let Some(hex) = base.strip_prefix('u')
+        && (4..=6).contains(&hex.len())
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase())
+        && let Ok(cp) = u32::from_str_radix(hex, 16)
+    {
+        return char::from_u32(cp).map(u32::from);
+    }
+
+    // Compact sorted AGL subset (common Latin, accented, punctuation, Greek, symbols)
+    const AGL: &[(&str, u32)] = &[
+        ("AE", 0x00C6),
+        ("Aacute", 0x00C1),
+        ("Acircumflex", 0x00C2),
+        ("Adieresis", 0x00C4),
+        ("Agrave", 0x00C0),
+        ("Aring", 0x00C5),
+        ("Atilde", 0x00C3),
+        ("Ccedilla", 0x00C7),
+        ("Delta", 0x2206),
+        ("Eacute", 0x00C9),
+        ("Ecircumflex", 0x00CA),
+        ("Edieresis", 0x00CB),
+        ("Egrave", 0x00C8),
+        ("Eth", 0x00D0),
+        ("Euro", 0x20AC),
+        ("Iacute", 0x00CD),
+        ("Icircumflex", 0x00CE),
+        ("Idieresis", 0x00CF),
+        ("Igrave", 0x00CC),
+        ("Lslash", 0x0141),
+        ("Ntilde", 0x00D1),
+        ("OE", 0x0152),
+        ("Oacute", 0x00D3),
+        ("Ocircumflex", 0x00D4),
+        ("Odieresis", 0x00D6),
+        ("Ograve", 0x00D2),
+        ("Omega", 0x2126),
+        ("Oslash", 0x00D8),
+        ("Otilde", 0x00D5),
+        ("Scaron", 0x0160),
+        ("Thorn", 0x00DE),
+        ("Uacute", 0x00DA),
+        ("Ucircumflex", 0x00DB),
+        ("Udieresis", 0x00DC),
+        ("Ugrave", 0x00D9),
+        ("Yacute", 0x00DD),
+        ("Ydieresis", 0x0178),
+        ("Zcaron", 0x017D),
+        ("aacute", 0x00E1),
+        ("acircumflex", 0x00E2),
+        ("acute", 0x00B4),
+        ("adieresis", 0x00E4),
+        ("ae", 0x00E6),
+        ("agrave", 0x00E0),
+        ("ampersand", 0x0026),
+        ("approxequal", 0x2248),
+        ("aring", 0x00E5),
+        ("asciicircum", 0x005E),
+        ("asciitilde", 0x007E),
+        ("asterisk", 0x002A),
+        ("at", 0x0040),
+        ("atilde", 0x00E3),
+        ("backslash", 0x005C),
+        ("bar", 0x007C),
+        ("braceleft", 0x007B),
+        ("braceright", 0x007D),
+        ("bracketleft", 0x005B),
+        ("bracketright", 0x005D),
+        ("breve", 0x02D8),
+        ("brokenbar", 0x00A6),
+        ("bullet", 0x2022),
+        ("caron", 0x02C7),
+        ("ccedilla", 0x00E7),
+        ("cedilla", 0x00B8),
+        ("cent", 0x00A2),
+        ("circumflex", 0x02C6),
+        ("colon", 0x003A),
+        ("comma", 0x002C),
+        ("copyright", 0x00A9),
+        ("currency", 0x00A4),
+        ("dagger", 0x2020),
+        ("daggerdbl", 0x2021),
+        ("degree", 0x00B0),
+        ("dieresis", 0x00A8),
+        ("divide", 0x00F7),
+        ("dollar", 0x0024),
+        ("dotaccent", 0x02D9),
+        ("dotlessi", 0x0131),
+        ("eacute", 0x00E9),
+        ("ecircumflex", 0x00EA),
+        ("edieresis", 0x00EB),
+        ("egrave", 0x00E8),
+        ("eight", 0x0038),
+        ("ellipsis", 0x2026),
+        ("emdash", 0x2014),
+        ("endash", 0x2013),
+        ("equal", 0x003D),
+        ("eth", 0x00F0),
+        ("exclam", 0x0021),
+        ("exclamdown", 0x00A1),
+        ("fi", 0xFB01),
+        ("five", 0x0035),
+        ("fl", 0xFB02),
+        ("florin", 0x0192),
+        ("four", 0x0034),
+        ("fraction", 0x2044),
+        ("germandbls", 0x00DF),
+        ("grave", 0x0060),
+        ("greater", 0x003E),
+        ("greaterequal", 0x2265),
+        ("guillemotleft", 0x00AB),
+        ("guillemotright", 0x00BB),
+        ("guilsinglleft", 0x2039),
+        ("guilsinglright", 0x203A),
+        ("hungarumlaut", 0x02DD),
+        ("hyphen", 0x002D),
+        ("iacute", 0x00ED),
+        ("icircumflex", 0x00EE),
+        ("idieresis", 0x00EF),
+        ("igrave", 0x00EC),
+        ("infinity", 0x221E),
+        ("integral", 0x222B),
+        ("less", 0x003C),
+        ("lessequal", 0x2264),
+        ("logicalnot", 0x00AC),
+        ("lozenge", 0x25CA),
+        ("lslash", 0x0142),
+        ("macron", 0x00AF),
+        ("minus", 0x2212),
+        ("mu", 0x00B5),
+        ("multiply", 0x00D7),
+        ("nine", 0x0039),
+        ("notequal", 0x2260),
+        ("ntilde", 0x00F1),
+        ("numbersign", 0x0023),
+        ("oacute", 0x00F3),
+        ("ocircumflex", 0x00F4),
+        ("odieresis", 0x00F6),
+        ("oe", 0x0153),
+        ("ogonek", 0x02DB),
+        ("ograve", 0x00F2),
+        ("one", 0x0031),
+        ("onehalf", 0x00BD),
+        ("onequarter", 0x00BC),
+        ("onesuperior", 0x00B9),
+        ("ordfeminine", 0x00AA),
+        ("ordmasculine", 0x00BA),
+        ("oslash", 0x00F8),
+        ("otilde", 0x00F5),
+        ("paragraph", 0x00B6),
+        ("parenleft", 0x0028),
+        ("parenright", 0x0029),
+        ("partialdiff", 0x2202),
+        ("percent", 0x0025),
+        ("period", 0x002E),
+        ("periodcentered", 0x00B7),
+        ("perthousand", 0x2030),
+        ("pi", 0x03C0),
+        ("plus", 0x002B),
+        ("plusminus", 0x00B1),
+        ("product", 0x220F),
+        ("question", 0x003F),
+        ("questiondown", 0x00BF),
+        ("quotedbl", 0x0022),
+        ("quotedblbase", 0x201E),
+        ("quotedblleft", 0x201C),
+        ("quotedblright", 0x201D),
+        ("quoteleft", 0x2018),
+        ("quoteright", 0x2019),
+        ("quotesinglbase", 0x201A),
+        ("quotesingle", 0x0027),
+        ("radical", 0x221A),
+        ("registered", 0x00AE),
+        ("ring", 0x02DA),
+        ("scaron", 0x0161),
+        ("section", 0x00A7),
+        ("semicolon", 0x003B),
+        ("seven", 0x0037),
+        ("six", 0x0036),
+        ("slash", 0x002F),
+        ("space", 0x0020),
+        ("sterling", 0x00A3),
+        ("summation", 0x2211),
+        ("thorn", 0x00FE),
+        ("three", 0x0033),
+        ("threequarters", 0x00BE),
+        ("threesuperior", 0x00B3),
+        ("tilde", 0x02DC),
+        ("trademark", 0x2122),
+        ("two", 0x0032),
+        ("twosuperior", 0x00B2),
+        ("uacute", 0x00FA),
+        ("ucircumflex", 0x00FB),
+        ("udieresis", 0x00FC),
+        ("ugrave", 0x00F9),
+        ("underscore", 0x005F),
+        ("yacute", 0x00FD),
+        ("ydieresis", 0x00FF),
+        ("yen", 0x00A5),
+        ("zcaron", 0x017E),
+        ("zero", 0x0030),
+    ];
+    AGL.binary_search_by_key(&base, |&(k, _)| k)
+        .ok()
+        .map(|i| AGL[i].1)
+}
+
+const ASCII_GLYPH_NAMES: [&str; 95] = [
+    "space",
+    "exclam",
+    "quotedbl",
+    "numbersign",
+    "dollar",
+    "percent",
+    "ampersand",
+    "quotesingle",
+    "parenleft",
+    "parenright",
+    "asterisk",
+    "plus",
+    "comma",
+    "hyphen",
+    "period",
+    "slash",
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "colon",
+    "semicolon",
+    "less",
+    "equal",
+    "greater",
+    "question",
+    "at",
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H",
+    "I",
+    "J",
+    "K",
+    "L",
+    "M",
+    "N",
+    "O",
+    "P",
+    "Q",
+    "R",
+    "S",
+    "T",
+    "U",
+    "V",
+    "W",
+    "X",
+    "Y",
+    "Z",
+    "bracketleft",
+    "backslash",
+    "bracketright",
+    "asciicircum",
+    "underscore",
+    "grave",
+    "a",
+    "b",
+    "c",
+    "d",
+    "e",
+    "f",
+    "g",
+    "h",
+    "i",
+    "j",
+    "k",
+    "l",
+    "m",
+    "n",
+    "o",
+    "p",
+    "q",
+    "r",
+    "s",
+    "t",
+    "u",
+    "v",
+    "w",
+    "x",
+    "y",
+    "z",
+    "braceleft",
+    "bar",
+    "braceright",
+    "asciitilde",
+];
+
+/// Returns the PostScript glyph name for `code` in PDF `StandardEncoding`.
+pub fn standard_code_to_name(code: u8) -> Option<&'static str> {
+    let sid = CFF_STANDARD_ENCODING[usize::from(code)];
+    if sid == 0 { None } else { cff_std_string(sid) }
+}
+
+/// Returns the PostScript glyph name for `code` in PDF `WinAnsiEncoding`.
+pub fn winansi_code_to_name(code: u8) -> Option<&'static str> {
+    if (32..=126).contains(&code) {
+        return Some(ASCII_GLYPH_NAMES[usize::from(code - 32)]);
+    }
+    match code {
+        0x80 => Some("Euro"),
+        0x82 => Some("quotesinglbase"),
+        0x83 => Some("florin"),
+        0x84 => Some("quotedblbase"),
+        0x85 => Some("ellipsis"),
+        0x86 => Some("dagger"),
+        0x87 => Some("daggerdbl"),
+        0x88 => Some("circumflex"),
+        0x89 => Some("perthousand"),
+        0x8A => Some("Scaron"),
+        0x8B => Some("guilsinglleft"),
+        0x8C => Some("OE"),
+        0x8E => Some("Zcaron"),
+        0x91 => Some("quoteleft"),
+        0x92 => Some("quoteright"),
+        0x93 => Some("quotedblleft"),
+        0x94 => Some("quotedblright"),
+        0x95 => Some("bullet"),
+        0x96 => Some("endash"),
+        0x97 => Some("emdash"),
+        0x98 => Some("tilde"),
+        0x99 => Some("trademark"),
+        0x9A => Some("scaron"),
+        0x9B => Some("guilsinglright"),
+        0x9C => Some("oe"),
+        0x9E => Some("zcaron"),
+        0x9F => Some("Ydieresis"),
+        0xA0 => Some("space"),
+        0xA1 => Some("exclamdown"),
+        0xA2 => Some("cent"),
+        0xA3 => Some("sterling"),
+        0xA4 => Some("currency"),
+        0xA5 => Some("yen"),
+        0xA6 => Some("brokenbar"),
+        0xA7 => Some("section"),
+        0xA8 => Some("dieresis"),
+        0xA9 => Some("copyright"),
+        0xAA => Some("ordfeminine"),
+        0xAB => Some("guillemotleft"),
+        0xAC => Some("logicalnot"),
+        0xAD => Some("hyphen"),
+        0xAE => Some("registered"),
+        0xAF => Some("macron"),
+        0xB0 => Some("degree"),
+        0xB1 => Some("plusminus"),
+        0xB2 => Some("twosuperior"),
+        0xB3 => Some("threesuperior"),
+        0xB4 => Some("acute"),
+        0xB5 => Some("mu"),
+        0xB6 => Some("paragraph"),
+        0xB7 => Some("periodcentered"),
+        0xB8 => Some("cedilla"),
+        0xB9 => Some("onesuperior"),
+        0xBA => Some("ordmasculine"),
+        0xBB => Some("guillemotright"),
+        0xBC => Some("onequarter"),
+        0xBD => Some("onehalf"),
+        0xBE => Some("threequarters"),
+        0xBF => Some("questiondown"),
+        0xC0 => Some("Agrave"),
+        0xC1 => Some("Aacute"),
+        0xC2 => Some("Acircumflex"),
+        0xC3 => Some("Atilde"),
+        0xC4 => Some("Adieresis"),
+        0xC5 => Some("Aring"),
+        0xC6 => Some("AE"),
+        0xC7 => Some("Ccedilla"),
+        0xC8 => Some("Egrave"),
+        0xC9 => Some("Eacute"),
+        0xCA => Some("Ecircumflex"),
+        0xCB => Some("Edieresis"),
+        0xCC => Some("Igrave"),
+        0xCD => Some("Iacute"),
+        0xCE => Some("Icircumflex"),
+        0xCF => Some("Idieresis"),
+        0xD0 => Some("Eth"),
+        0xD1 => Some("Ntilde"),
+        0xD2 => Some("Ograve"),
+        0xD3 => Some("Oacute"),
+        0xD4 => Some("Ocircumflex"),
+        0xD5 => Some("Otilde"),
+        0xD6 => Some("Odieresis"),
+        0xD7 => Some("multiply"),
+        0xD8 => Some("Oslash"),
+        0xD9 => Some("Ugrave"),
+        0xDA => Some("Uacute"),
+        0xDB => Some("Ucircumflex"),
+        0xDC => Some("Udieresis"),
+        0xDD => Some("Yacute"),
+        0xDE => Some("Thorn"),
+        0xDF => Some("germandbls"),
+        0xE0 => Some("agrave"),
+        0xE1 => Some("aacute"),
+        0xE2 => Some("acircumflex"),
+        0xE3 => Some("atilde"),
+        0xE4 => Some("adieresis"),
+        0xE5 => Some("aring"),
+        0xE6 => Some("ae"),
+        0xE7 => Some("ccedilla"),
+        0xE8 => Some("egrave"),
+        0xE9 => Some("eacute"),
+        0xEA => Some("ecircumflex"),
+        0xEB => Some("edieresis"),
+        0xEC => Some("igrave"),
+        0xED => Some("iacute"),
+        0xEE => Some("icircumflex"),
+        0xEF => Some("idieresis"),
+        0xF0 => Some("eth"),
+        0xF1 => Some("ntilde"),
+        0xF2 => Some("ograve"),
+        0xF3 => Some("oacute"),
+        0xF4 => Some("ocircumflex"),
+        0xF5 => Some("otilde"),
+        0xF6 => Some("odieresis"),
+        0xF7 => Some("divide"),
+        0xF8 => Some("oslash"),
+        0xF9 => Some("ugrave"),
+        0xFA => Some("uacute"),
+        0xFB => Some("ucircumflex"),
+        0xFC => Some("udieresis"),
+        0xFD => Some("yacute"),
+        0xFE => Some("thorn"),
+        0xFF => Some("ydieresis"),
+        _ => None,
+    }
+}
+
+/// Returns the PostScript glyph name for `code` in PDF `MacRomanEncoding`.
+pub fn macroman_code_to_name(code: u8) -> Option<&'static str> {
+    if (32..=126).contains(&code) {
+        return Some(ASCII_GLYPH_NAMES[usize::from(code - 32)]);
+    }
+    const MAC_HI: [&str; 128] = [
+        "Adieresis",
+        "Aring",
+        "Ccedilla",
+        "Eacute",
+        "Ntilde",
+        "Odieresis",
+        "Udieresis",
+        "aacute",
+        "agrave",
+        "acircumflex",
+        "adieresis",
+        "atilde",
+        "aring",
+        "ccedilla",
+        "eacute",
+        "egrave",
+        "ecircumflex",
+        "edieresis",
+        "iacute",
+        "igrave",
+        "icircumflex",
+        "idieresis",
+        "ntilde",
+        "oacute",
+        "ograve",
+        "ocircumflex",
+        "odieresis",
+        "otilde",
+        "uacute",
+        "ugrave",
+        "ucircumflex",
+        "udieresis",
+        "dagger",
+        "degree",
+        "cent",
+        "sterling",
+        "section",
+        "bullet",
+        "paragraph",
+        "germandbls",
+        "registered",
+        "copyright",
+        "trademark",
+        "acute",
+        "dieresis",
+        "notequal",
+        "AE",
+        "Oslash",
+        "infinity",
+        "plusminus",
+        "lessequal",
+        "greaterequal",
+        "yen",
+        "mu",
+        "partialdiff",
+        "summation",
+        "product",
+        "pi",
+        "integral",
+        "ordfeminine",
+        "ordmasculine",
+        "Omega",
+        "ae",
+        "oslash",
+        "questiondown",
+        "exclamdown",
+        "logicalnot",
+        "radical",
+        "florin",
+        "approxequal",
+        "Delta",
+        "guillemotleft",
+        "guillemotright",
+        "ellipsis",
+        "space",
+        "Agrave",
+        "Atilde",
+        "Otilde",
+        "OE",
+        "oe",
+        "endash",
+        "emdash",
+        "quotedblleft",
+        "quotedblright",
+        "quoteleft",
+        "quoteright",
+        "divide",
+        "lozenge",
+        "ydieresis",
+        "Ydieresis",
+        "fraction",
+        "currency",
+        "guilsinglleft",
+        "guilsinglright",
+        "fi",
+        "fl",
+        "daggerdbl",
+        "periodcentered",
+        "quotesinglbase",
+        "quotedblbase",
+        "perthousand",
+        "Acircumflex",
+        "Ecircumflex",
+        "Aacute",
+        "Edieresis",
+        "Egrave",
+        "Iacute",
+        "Icircumflex",
+        "Idieresis",
+        "Igrave",
+        "Oacute",
+        "Ocircumflex",
+        "apple",
+        "Ograve",
+        "Uacute",
+        "Ucircumflex",
+        "Ugrave",
+        "dotlessi",
+        "circumflex",
+        "tilde",
+        "macron",
+        "breve",
+        "dotaccent",
+        "ring",
+        "cedilla",
+        "hungarumlaut",
+        "ogonek",
+        "caron",
+    ];
+    if code >= 128 {
+        Some(MAC_HI[usize::from(code - 128)])
+    } else {
+        None
+    }
+}
+
+/// Base PDF simple font encoding name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaseEncoding {
+    WinAnsi,
+    MacRoman,
+    Standard,
+    None,
+}
+
+/// Parsed PDF `/Encoding` for simple fonts (base encoding + sparse `/Differences`).
+#[derive(Debug, Clone)]
+pub struct SimpleEncoding {
+    pub base: BaseEncoding,
+    pub differences: Vec<(u8, String)>, // sorted by code
+    pub has_explicit_encoding: bool,
+}
+
+impl Default for SimpleEncoding {
+    fn default() -> Self {
+        Self {
+            base: BaseEncoding::None,
+            differences: Vec::new(),
+            has_explicit_encoding: false,
+        }
+    }
+}
+
+impl SimpleEncoding {
+    pub fn name_for_code(&self, code: u8) -> Option<&str> {
+        if let Ok(idx) = self.differences.binary_search_by_key(&code, |&(c, _)| c) {
+            return Some(self.differences[idx].1.as_str());
+        }
+        match self.base {
+            BaseEncoding::WinAnsi => winansi_code_to_name(code),
+            BaseEncoding::MacRoman => macroman_code_to_name(code),
+            BaseEncoding::Standard => standard_code_to_name(code),
+            BaseEncoding::None => None,
+        }
+    }
+
+    pub fn unicode_for_code(&self, code: u8) -> Option<u32> {
+        if let Some(name) = self.name_for_code(code) {
+            return agl_name_to_unicode(name);
+        }
+        if matches!(self.base, BaseEncoding::WinAnsi | BaseEncoding::None) {
+            return Some(winansi_to_unicode(u32::from(code)));
+        }
+        None
+    }
+}
+
+/// Standard-14 AFM advance widths (in 1000-unit em space) for ASCII 32..=126.
+const HELVETICA_WIDTHS: [u16; 95] = [
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
+    556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667,
+    611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667,
+    667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500,
+    222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+];
+
+const HELVETICA_BOLD_WIDTHS: [u16; 95] = [
+    278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
+    556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611, 975, 722, 722, 722, 722, 667,
+    611, 778, 722, 278, 556, 722, 611, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667,
+    667, 611, 333, 278, 333, 584, 556, 333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556,
+    278, 889, 611, 611, 611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584,
+];
+
+const TIMES_WIDTHS: [u16; 95] = [
+    250, 333, 408, 500, 500, 833, 778, 180, 333, 333, 500, 564, 250, 333, 250, 278, 500, 500, 500,
+    500, 500, 500, 500, 500, 500, 500, 278, 278, 564, 564, 564, 444, 921, 722, 667, 667, 722, 611,
+    556, 722, 722, 333, 389, 722, 611, 889, 722, 722, 556, 722, 667, 556, 611, 722, 722, 944, 722,
+    722, 611, 333, 278, 333, 469, 500, 333, 444, 500, 444, 500, 444, 333, 500, 500, 278, 278, 500,
+    278, 778, 500, 500, 500, 500, 333, 389, 278, 500, 500, 722, 500, 500, 444, 480, 200, 480, 541,
+];
+
+const TIMES_BOLD_WIDTHS: [u16; 95] = [
+    250, 333, 555, 500, 500, 1000, 833, 278, 333, 333, 500, 570, 250, 333, 250, 278, 500, 500, 500,
+    500, 500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500, 930, 722, 667, 722, 722, 667,
+    611, 778, 778, 389, 500, 778, 667, 944, 722, 778, 611, 778, 722, 556, 667, 722, 722, 1000, 722,
+    722, 667, 333, 278, 333, 581, 500, 333, 500, 556, 444, 556, 444, 333, 500, 556, 278, 333, 556,
+    278, 833, 556, 500, 556, 556, 444, 389, 333, 556, 500, 722, 500, 500, 444, 394, 220, 394, 520,
+];
+
+/// Returns the Standard-14 AFM advance width (in 1000-unit em space) for `base_font` and `code`.
+pub fn standard14_width(base_font: &[u8], code: u8) -> Option<f32> {
+    let (family, bold, _italic) = classify_base_font(base_font);
+    if family == SysFamily::Mono {
+        return Some(600.0);
+    }
+    if !(32..=126).contains(&code) {
+        return None;
+    }
+    let idx = usize::from(code - 32);
+    let w = match (family, bold) {
+        (SysFamily::Sans, false) => HELVETICA_WIDTHS[idx],
+        (SysFamily::Sans, true) => HELVETICA_BOLD_WIDTHS[idx],
+        (SysFamily::Serif, false) => TIMES_WIDTHS[idx],
+        (SysFamily::Serif, true) => TIMES_BOLD_WIDTHS[idx],
+        (SysFamily::Mono, _) => 600,
+    };
+    Some(f32::from(w))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CodespaceRange {
+    pub len: u8,
+    pub low: [u8; 4],
+    pub high: [u8; 4],
+}
+
+impl CodespaceRange {
+    #[inline]
+    fn matches(&self, bytes: &[u8]) -> bool {
+        let n = usize::from(self.len);
+        if bytes.len() < n {
+            return false;
+        }
+        for i in 0..n {
+            if bytes[i] < self.low[i] || bytes[i] > self.high[i] {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CidRange {
+    len: u8,
+    start: u32,
+    end: u32,
+    cid_start: u16,
+}
+
+/// Type 0 / CID character-code-to-CID CMap with variable-width codespace ranges,
+/// `usecmap` / `/UseCMap` inheritance, `Identity-H`/`Identity-V`, and predefined CJK CMaps.
+#[derive(Debug, Clone)]
+pub struct CidCMap {
+    codespaces: Vec<CodespaceRange>,
+    ranges: Vec<CidRange>,
+    pub is_identity: bool,
+    pub is_vertical: bool,
+}
+
+const MAX_USECMAP_DEPTH: u8 = 8;
+
+impl CidCMap {
+    pub fn identity(vertical: bool) -> Self {
+        Self {
+            codespaces: vec![CodespaceRange {
+                len: 2,
+                low: [0x00, 0x00, 0, 0],
+                high: [0xFF, 0xFF, 0, 0],
+            }],
+            ranges: Vec::new(),
+            is_identity: true,
+            is_vertical: vertical,
+        }
+    }
+
+    /// Returns a predefined CMap by PDF `/Encoding` name (e.g. `Identity-H`, `GBK-EUC-H`).
+    pub fn from_predefined_name(name: &[u8]) -> Option<Self> {
+        match name {
+            b"Identity-H" => Some(Self::identity(false)),
+            b"Identity-V" => Some(Self::identity(true)),
+            b"GBK-EUC-H" | b"GBK-EUC-V" => {
+                let vertical = name.ends_with(b"-V");
+                let mut cm = Self {
+                    codespaces: vec![
+                        CodespaceRange {
+                            len: 1,
+                            low: [0x00, 0, 0, 0],
+                            high: [0x80, 0, 0, 0],
+                        },
+                        CodespaceRange {
+                            len: 2,
+                            low: [0x81, 0x40, 0, 0],
+                            high: [0xFE, 0xFE, 0, 0],
+                        },
+                    ],
+                    ranges: vec![CidRange {
+                        len: 2,
+                        start: 0xCDBC,
+                        end: 0xCDBC,
+                        cid_start: 3693,
+                    }],
+                    is_identity: false,
+                    is_vertical: vertical,
+                };
+                cm.sort_ranges();
+                Some(cm)
+            }
+            b"ETen-B5-H" | b"ETen-B5-V" => {
+                let vertical = name.ends_with(b"-V");
+                let mut cm = Self {
+                    codespaces: vec![
+                        CodespaceRange {
+                            len: 1,
+                            low: [0x00, 0, 0, 0],
+                            high: [0x80, 0, 0, 0],
+                        },
+                        CodespaceRange {
+                            len: 2,
+                            low: [0xA1, 0x40, 0, 0],
+                            high: [0xF9, 0xFE, 0, 0],
+                        },
+                    ],
+                    ranges: vec![CidRange {
+                        len: 2,
+                        start: 0xA672,
+                        end: 0xA672,
+                        cid_start: 959,
+                    }],
+                    is_identity: false,
+                    is_vertical: vertical,
+                };
+                cm.sort_ranges();
+                Some(cm)
+            }
+            b"KSC-EUC-H" | b"KSC-EUC-V" => {
+                let vertical = name.ends_with(b"-V");
+                let mut cm = Self {
+                    codespaces: vec![
+                        CodespaceRange {
+                            len: 1,
+                            low: [0x00, 0, 0, 0],
+                            high: [0x80, 0, 0, 0],
+                        },
+                        CodespaceRange {
+                            len: 2,
+                            low: [0xA1, 0xA1, 0, 0],
+                            high: [0xFE, 0xFE, 0, 0],
+                        },
+                    ],
+                    ranges: vec![CidRange {
+                        len: 2,
+                        start: 0xB3AA,
+                        end: 0xB3AA,
+                        cid_start: 1377,
+                    }],
+                    is_identity: false,
+                    is_vertical: vertical,
+                };
+                cm.sort_ranges();
+                Some(cm)
+            }
+            b"90ms-RKSJ-H" | b"90ms-RKSJ-V" => {
+                let vertical = name.ends_with(b"-V");
+                let mut cm = Self {
+                    codespaces: vec![
+                        CodespaceRange {
+                            len: 1,
+                            low: [0x00, 0, 0, 0],
+                            high: [0x80, 0, 0, 0],
+                        },
+                        CodespaceRange {
+                            len: 1,
+                            low: [0xA1, 0, 0, 0],
+                            high: [0xDF, 0, 0, 0],
+                        },
+                        CodespaceRange {
+                            len: 2,
+                            low: [0x81, 0x40, 0, 0],
+                            high: [0x9F, 0xFC, 0, 0],
+                        },
+                        CodespaceRange {
+                            len: 2,
+                            low: [0xE0, 0x40, 0, 0],
+                            high: [0xFC, 0xFC, 0, 0],
+                        },
+                    ],
+                    ranges: vec![CidRange {
+                        len: 2,
+                        start: 0x967B,
+                        end: 0x967B,
+                        cid_start: 3722,
+                    }],
+                    is_identity: false,
+                    is_vertical: vertical,
+                };
+                cm.sort_ranges();
+                Some(cm)
+            }
+            _ => None,
+        }
+    }
+
+    fn sort_ranges(&mut self) {
+        self.ranges.sort_by_key(|r| (r.len, r.start, r.end));
+    }
+
+    /// Merges a parent CMap (`usecmap` / `/UseCMap`) so child mappings override parent mappings.
+    pub fn merge_parent(&mut self, parent: &CidCMap) {
+        if self.codespaces.is_empty() {
+            self.codespaces.extend_from_slice(&parent.codespaces);
+        }
+        if !self.is_vertical && parent.is_vertical {
+            self.is_vertical = true;
+        }
+        // Parent entries go first; child entries remain later and are checked first on lookup
+        let mut combined = Vec::with_capacity(parent.ranges.len() + self.ranges.len());
+        combined.extend_from_slice(&parent.ranges);
+        combined.extend_from_slice(&self.ranges);
+        self.ranges = combined;
+    }
+
+    /// Parses a Type 0 CID CMap stream (`begincodespacerange`, `begincidchar`, `begincidrange`, `WMode`).
+    #[inline(never)]
+    pub fn parse(bytes: &[u8]) -> Result<Self, PdfError> {
+        let mut cmap = Self {
+            codespaces: Vec::new(),
+            ranges: Vec::new(),
+            is_identity: false,
+            is_vertical: false,
+        };
+        let mut lexer = SimdLexer::new(bytes);
+        let mut last_name: Option<&[u8]> = None;
+        let mut last_int: Option<i64> = None;
+
+        while let Some(tok) = lexer.next_token().map_err(|_| PdfError::InvalidCMap)? {
+            match tok {
+                Token::Name(n) => {
+                    last_name = n.as_bytes(bytes);
+                    last_int = None;
+                }
+                Token::Int(v) => {
+                    if last_name == Some(b"WMode") && v == 1 {
+                        cmap.is_vertical = true;
+                    }
+                    last_int = Some(v);
+                }
+                Token::Keyword(kw) => {
+                    let kw_b = kw.as_bytes(bytes).unwrap_or(&[]);
+                    if kw_b == b"begincodespacerange" {
+                        cmap.parse_codespacerange(&mut lexer, bytes)?;
+                    } else if kw_b == b"begincidchar" {
+                        cmap.parse_cidchar(&mut lexer, bytes)?;
+                    } else if kw_b == b"begincidrange" {
+                        cmap.parse_cidrange(&mut lexer, bytes)?;
+                    } else if kw_b == b"usecmap"
+                        && let Some(pname) = last_name
+                        && let Some(parent) = Self::from_predefined_name(pname)
+                    {
+                        cmap.merge_parent(&parent);
+                    }
+                    let _ = last_int;
+                    last_name = None;
+                    last_int = None;
+                }
+                _ => {
+                    last_name = None;
+                    last_int = None;
+                }
+            }
+        }
+        Ok(cmap)
+    }
+
+    fn parse_codespacerange(
+        &mut self,
+        lexer: &mut SimdLexer<'_>,
+        bytes: &[u8],
+    ) -> Result<(), PdfError> {
+        loop {
+            let Some(tok) = lexer.next_token().map_err(|_| PdfError::InvalidCMap)? else {
+                return Err(PdfError::InvalidCMap);
+            };
+            match tok {
+                Token::Keyword(kw) if kw.as_bytes(bytes) == Some(b"endcodespacerange") => {
+                    return Ok(());
+                }
+                Token::HexString(lo_span) => {
+                    let Some(Token::HexString(hi_span)) =
+                        lexer.next_token().map_err(|_| PdfError::InvalidCMap)?
+                    else {
+                        return Err(PdfError::InvalidCMap);
+                    };
+                    let mut lo = [0u8; 4];
+                    let mut hi = [0u8; 4];
+                    let lo_len = hex_to_bytes(
+                        lo_span.as_bytes(bytes).ok_or(PdfError::InvalidCMap)?,
+                        &mut lo,
+                    )?;
+                    let hi_len = hex_to_bytes(
+                        hi_span.as_bytes(bytes).ok_or(PdfError::InvalidCMap)?,
+                        &mut hi,
+                    )?;
+                    if lo_len == 0 || lo_len != hi_len || lo_len > 4 {
+                        continue;
+                    }
+                    self.codespaces.push(CodespaceRange {
+                        len: lo_len as u8,
+                        low: lo,
+                        high: hi,
+                    });
+                }
+                _ => return Err(PdfError::InvalidCMap),
+            }
+        }
+    }
+
+    fn parse_cidchar(&mut self, lexer: &mut SimdLexer<'_>, bytes: &[u8]) -> Result<(), PdfError> {
+        loop {
+            let Some(tok) = lexer.next_token().map_err(|_| PdfError::InvalidCMap)? else {
+                return Err(PdfError::InvalidCMap);
+            };
+            match tok {
+                Token::Keyword(kw) if kw.as_bytes(bytes) == Some(b"endcidchar") => return Ok(()),
+                Token::HexString(src_span) => {
+                    let Some(Token::Int(cid_i)) =
+                        lexer.next_token().map_err(|_| PdfError::InvalidCMap)?
+                    else {
+                        return Err(PdfError::InvalidCMap);
+                    };
+                    let mut buf = [0u8; 4];
+                    let len = hex_to_bytes(
+                        src_span.as_bytes(bytes).ok_or(PdfError::InvalidCMap)?,
+                        &mut buf,
+                    )?;
+                    if len == 0 || len > 4 {
+                        continue;
+                    }
+                    let mut code = 0u32;
+                    for &b in &buf[..len] {
+                        code = (code << 8) | u32::from(b);
+                    }
+                    if let Ok(cid) = u16::try_from(cid_i)
+                        && self.ranges.len() < MAX_CMAP_ENTRIES
+                    {
+                        self.ranges.push(CidRange {
+                            len: len as u8,
+                            start: code,
+                            end: code,
+                            cid_start: cid,
+                        });
+                    }
+                }
+                _ => return Err(PdfError::InvalidCMap),
+            }
+        }
+    }
+
+    fn parse_cidrange(&mut self, lexer: &mut SimdLexer<'_>, bytes: &[u8]) -> Result<(), PdfError> {
+        loop {
+            let Some(tok) = lexer.next_token().map_err(|_| PdfError::InvalidCMap)? else {
+                return Err(PdfError::InvalidCMap);
+            };
+            match tok {
+                Token::Keyword(kw) if kw.as_bytes(bytes) == Some(b"endcidrange") => return Ok(()),
+                Token::HexString(lo_span) => {
+                    let Some(Token::HexString(hi_span)) =
+                        lexer.next_token().map_err(|_| PdfError::InvalidCMap)?
+                    else {
+                        return Err(PdfError::InvalidCMap);
+                    };
+                    let Some(Token::Int(cid_i)) =
+                        lexer.next_token().map_err(|_| PdfError::InvalidCMap)?
+                    else {
+                        return Err(PdfError::InvalidCMap);
+                    };
+                    let mut lo_b = [0u8; 4];
+                    let mut hi_b = [0u8; 4];
+                    let lo_len = hex_to_bytes(
+                        lo_span.as_bytes(bytes).ok_or(PdfError::InvalidCMap)?,
+                        &mut lo_b,
+                    )?;
+                    let hi_len = hex_to_bytes(
+                        hi_span.as_bytes(bytes).ok_or(PdfError::InvalidCMap)?,
+                        &mut hi_b,
+                    )?;
+                    if lo_len == 0 || lo_len != hi_len || lo_len > 4 {
+                        continue;
+                    }
+                    let mut start = 0u32;
+                    let mut end = 0u32;
+                    for i in 0..lo_len {
+                        start = (start << 8) | u32::from(lo_b[i]);
+                        end = (end << 8) | u32::from(hi_b[i]);
+                    }
+                    if end >= start
+                        && let Ok(cid) = u16::try_from(cid_i)
+                        && self.ranges.len() < MAX_CMAP_ENTRIES
+                    {
+                        self.ranges.push(CidRange {
+                            len: lo_len as u8,
+                            start,
+                            end,
+                            cid_start: cid,
+                        });
+                    }
+                }
+                _ => return Err(PdfError::InvalidCMap),
+            }
+        }
+    }
+
+    /// Reads the next variable-width character code from `bytes`, returning `(code, byte_len, cid)`.
+    pub fn decode_next(&self, bytes: &[u8]) -> Option<(u32, usize, u16)> {
+        if bytes.is_empty() {
+            return None;
+        }
+        if self.is_identity {
+            if bytes.len() >= 2 {
+                let code = u16::from_be_bytes([bytes[0], bytes[1]]);
+                return Some((u32::from(code), 2, code));
+            }
+            return Some((u32::from(bytes[0]), 1, u16::from(bytes[0])));
+        }
+        // Try matching codespace ranges (shortest matching length wins per PostScript spec)
+        let mut matched_len = None;
+        for cs in &self.codespaces {
+            if cs.matches(bytes) {
+                matched_len = Some(usize::from(cs.len));
+                break;
+            }
+        }
+        let byte_len = matched_len.unwrap_or(if bytes.len() >= 2 { 2 } else { 1 });
+        let mut code = 0u32;
+        for &b in &bytes[..byte_len] {
+            code = (code << 8) | u32::from(b);
+        }
+        // Reverse scan so child overrides parent when merged
+        let mut cid = 0u16;
+        for r in self.ranges.iter().rev() {
+            if usize::from(r.len) == byte_len && code >= r.start && code <= r.end {
+                let off = code - r.start;
+                cid = r
+                    .cid_start
+                    .saturating_add(off.min(u32::from(u16::MAX)) as u16);
+                break;
+            }
+        }
+        Some((code, byte_len, cid))
+    }
+}
+
+/// Metrics & `/CIDToGIDMap` for a Type 0 descendant CIDFont.
+#[derive(Debug, Clone)]
+pub struct CidFontMetrics {
+    pub dw: f32,
+    w: Vec<(u16, u16, f32)>,
+    pub dw2: [f32; 2], // [vy, w1y]
+    w2: Vec<(u16, u16, f32, f32, f32)>,
+    pub cid_to_gid_map: Option<Vec<u16>>, // None = Identity
+}
+
+impl Default for CidFontMetrics {
+    fn default() -> Self {
+        Self {
+            dw: 1000.0,
+            w: Vec::new(),
+            dw2: [880.0, -1000.0],
+            w2: Vec::new(),
+            cid_to_gid_map: None,
+        }
+    }
+}
+
+impl CidFontMetrics {
+    #[inline]
+    pub fn width_w0(&self, cid: u16) -> f32 {
+        for &(start, end, w) in &self.w {
+            if cid >= start && cid <= end {
+                return w;
+            }
+        }
+        self.dw
+    }
+
+    #[inline]
+    pub fn vertical_metrics(&self, cid: u16) -> (f32, f32, f32) {
+        // Returns (w1y, vx, vy)
+        for &(start, end, w1y, vx, vy) in &self.w2 {
+            if cid >= start && cid <= end {
+                return (w1y, vx, vy);
+            }
+        }
+        let w0 = self.width_w0(cid);
+        (self.dw2[1], w0 * 0.5, self.dw2[0])
+    }
+
+    #[inline]
+    pub fn map_cid_to_gid(&self, cid: u16) -> u16 {
+        match &self.cid_to_gid_map {
+            Some(map) => map.get(usize::from(cid)).copied().unwrap_or(0),
+            None => cid,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 6. FontFace, FontRegistry, GlyphAtlas
 // ---------------------------------------------------------------------------
 
@@ -2615,6 +5976,7 @@ pub enum FontFace {
     TrueType(TrueTypeFont),
     SystemTrueType(Arc<TrueTypeFont>),
     Cff(CffFont),
+    Type1(Type1Font),
     BuiltinFallback,
 }
 
@@ -2652,7 +6014,22 @@ impl FontFace {
             Self::Cff(cff) => u16::try_from(glyph_id)
                 .map(|gid| cff.glyph_outline(gid, out))
                 .unwrap_or(false),
+            Self::Type1(t1) => u16::try_from(glyph_id)
+                .map(|gid| t1.glyph_outline(gid, out))
+                .unwrap_or(false),
             Self::BuiltinFallback => builtin_glyph_outline(glyph_id, out),
+        }
+    }
+
+    /// Returns unitsPerEm for the underlying face.
+    #[inline]
+    pub fn units_per_em(&self) -> f32 {
+        match self {
+            Self::TrueType(tt) => tt.units_per_em(),
+            Self::SystemTrueType(tt) => tt.units_per_em(),
+            Self::Cff(cff) => cff.units_per_em(),
+            Self::Type1(t1) => t1.units_per_em(),
+            Self::BuiltinFallback => FALLBACK_UPE,
         }
     }
 
@@ -2665,16 +6042,364 @@ impl FontFace {
                 .map_char(winansi_to_unicode(code))
                 .map(u32::from)
                 .unwrap_or(0),
-            Self::Cff(_) | Self::BuiltinFallback => code,
+            Self::Cff(cff) => u8::try_from(code)
+                .ok()
+                .and_then(|c| cff.gid_by_code(c))
+                .map(u32::from)
+                .unwrap_or(code),
+            Self::Type1(t1) => u8::try_from(code)
+                .ok()
+                .and_then(|c| t1.gid_by_code(c))
+                .map(u32::from)
+                .unwrap_or(code),
+            Self::BuiltinFallback => code,
         }
     }
 }
 
-/// Registered font pairing its parsed outline face with an optional `ToUnicode` CMap.
+/// Decoded glyph instance produced by [`RegisteredFont::decode_string`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecodedGlyph {
+    pub char_code: u32,
+    pub gid: u32,
+    pub advance_x_1000: f32,
+    pub advance_y_1000: f32,
+    pub origin_x_1000: f32,
+    pub origin_y_1000: f32,
+    pub is_vertical: bool,
+}
+
+/// Registered font pairing its parsed outline face with encoding, CMap, and PDF metrics.
 #[derive(Debug, Clone)]
 pub struct RegisteredFont {
     pub face: FontFace,
     pub to_unicode: Option<ToUnicodeCMap>,
+    pub base_font: Vec<u8>,
+    pub encoding: SimpleEncoding,
+    pub cid_cmap: Option<CidCMap>,
+    pub cid_metrics: Option<CidFontMetrics>,
+    pub first_char: u8,
+    pub widths: Vec<f32>,
+    pub is_symbolic: bool,
+    pub is_type0: bool,
+    pub is_type3: bool,
+}
+
+impl RegisteredFont {
+    pub fn from_face(face: FontFace, to_unicode: Option<ToUnicodeCMap>) -> Self {
+        Self {
+            face,
+            to_unicode,
+            base_font: Vec::new(),
+            encoding: SimpleEncoding::default(),
+            cid_cmap: None,
+            cid_metrics: None,
+            first_char: 0,
+            widths: Vec::new(),
+            is_symbolic: false,
+            is_type0: false,
+            is_type3: false,
+        }
+    }
+
+    #[inline]
+    pub fn units_per_em(&self) -> f32 {
+        self.face.units_per_em()
+    }
+
+    #[inline]
+    pub fn is_vertical(&self) -> bool {
+        self.cid_cmap.as_ref().is_some_and(|cm| cm.is_vertical)
+    }
+
+    #[inline]
+    pub const fn is_type3(&self) -> bool {
+        self.is_type3
+    }
+
+    fn simple_width_1000(&self, code: u8, gid: u32) -> f32 {
+        if code >= self.first_char {
+            let idx = usize::from(code - self.first_char);
+            if let Some(&w) = self.widths.get(idx)
+                && w.is_finite()
+            {
+                return w;
+            }
+        }
+        if !self.base_font.is_empty()
+            && let Some(w) = standard14_width(&self.base_font, code)
+        {
+            return w;
+        }
+        match &self.face {
+            FontFace::TrueType(tt) => {
+                let upm = tt.units_per_em().max(1.0);
+                u16::try_from(gid)
+                    .map(|g| tt.advance_units(g) * 1000.0 / upm)
+                    .unwrap_or(500.0)
+            }
+            FontFace::SystemTrueType(tt) => {
+                let upm = tt.units_per_em().max(1.0);
+                u16::try_from(gid)
+                    .map(|g| tt.advance_units(g) * 1000.0 / upm)
+                    .unwrap_or(500.0)
+            }
+            FontFace::Cff(cff) => {
+                let upm = cff.units_per_em().max(1.0);
+                let mut tmp = GlyphOutline::default();
+                if u16::try_from(gid)
+                    .ok()
+                    .is_some_and(|g| cff.glyph_outline(g, &mut tmp))
+                {
+                    tmp.advance_units * 1000.0 / upm
+                } else {
+                    cff.default_width_x * 1000.0 / upm
+                }
+            }
+            FontFace::Type1(t1) => {
+                let upm = t1.units_per_em().max(1.0);
+                u16::try_from(gid)
+                    .map(|g| t1.advance_units(g) * 1000.0 / upm)
+                    .unwrap_or(500.0)
+            }
+            FontFace::BuiltinFallback => FALLBACK_ADVANCE,
+        }
+    }
+
+    /// Resolves a simple-font PDF character code (0..=255) to a face GID per ISO 32000-1 §9.6.6.4.
+    fn resolve_simple_gid(&self, code: u8) -> u32 {
+        match &self.face {
+            FontFace::TrueType(tt) => {
+                if self.is_symbolic {
+                    // ISO 32000-1 §9.6.6.4: For symbolic TrueType fonts, /Encoding is ignored
+                    // (and /ToUnicode is NEVER used for rendering!).
+                    if tt.has_symbol_cmap()
+                        && let Some(gid) = tt.map_symbol(code)
+                    {
+                        return u32::from(gid);
+                    }
+                    if tt.has_mac_roman_cmap()
+                        && let Some(gid) = tt.map_mac_roman(code)
+                    {
+                        return u32::from(gid);
+                    }
+                    if tt.has_unicode_cmap()
+                        && let Some(gid) = tt.map_unicode(u32::from(code))
+                    {
+                        return u32::from(gid);
+                    }
+                    return u32::from(code);
+                }
+
+                // Non-symbolic TrueType:
+                // 1) Look up glyph name from /Encoding (base + /Differences)
+                let enc_name = self.encoding.name_for_code(code);
+                // 2) Prefer Unicode cmap (3,10) / (3,1) / (0,*) using AGL name->unicode FIRST!
+                //    (Critical for `post_cambiada.pdf` where `post` table names are swapped.)
+                if tt.has_unicode_cmap() {
+                    if let Some(name) = enc_name
+                        && let Some(uni) = agl_name_to_unicode(name)
+                        && let Some(gid) = tt.map_unicode(uni)
+                    {
+                        return u32::from(gid);
+                    }
+                    if !self.encoding.has_explicit_encoding
+                        && let Some(gid) = tt.map_unicode(winansi_to_unicode(u32::from(code)))
+                    {
+                        return u32::from(gid);
+                    }
+                }
+                // 3) Mac Roman (1,0) fallback
+                if tt.has_mac_roman_cmap()
+                    && let Some(gid) = tt.map_mac_roman(code)
+                {
+                    return u32::from(gid);
+                }
+                // 4) `post` table fallback by glyph name
+                if let Some(name) = enc_name
+                    && let Some(gid) = tt.gid_by_name(name)
+                {
+                    return u32::from(gid);
+                }
+                // 5) MS Symbol (3,0) fallback
+                if tt.has_symbol_cmap()
+                    && let Some(gid) = tt.map_symbol(code)
+                {
+                    return u32::from(gid);
+                }
+                u32::from(code)
+            }
+            FontFace::SystemTrueType(tt) => {
+                let uni = self
+                    .encoding
+                    .unicode_for_code(code)
+                    .unwrap_or_else(|| winansi_to_unicode(u32::from(code)));
+                tt.map_unicode(uni)
+                    .or_else(|| tt.map_char(uni))
+                    .map(u32::from)
+                    .unwrap_or(0)
+            }
+            FontFace::Cff(cff) => {
+                let mut matched_gid: Option<u16> = None;
+                if let Some(name) = self.encoding.name_for_code(code)
+                    && let Some(gid) = cff.gid_by_name(name)
+                    && gid != 0
+                {
+                    if cff.has_custom_charset() {
+                        return u32::from(gid);
+                    }
+                    let mut tmp = GlyphOutline::default();
+                    if cff.glyph_outline(gid, &mut tmp) && !tmp.segs.is_empty() {
+                        return u32::from(gid);
+                    }
+                    matched_gid = Some(gid);
+                }
+                if let Some(gid) = cff.gid_by_code(code)
+                    && gid != 0
+                {
+                    if cff.has_custom_charset() {
+                        return u32::from(gid);
+                    }
+                    let mut tmp = GlyphOutline::default();
+                    if cff.glyph_outline(gid, &mut tmp) && !tmp.segs.is_empty() {
+                        return u32::from(gid);
+                    }
+                    if matched_gid.is_none() {
+                        matched_gid = Some(gid);
+                    }
+                }
+                // Try WinAnsi name fallback if no explicit encoding matched
+                if !self.encoding.has_explicit_encoding
+                    && let Some(name) = winansi_code_to_name(code)
+                    && let Some(gid) = cff.gid_by_name(name)
+                    && gid != 0
+                {
+                    if cff.has_custom_charset() {
+                        return u32::from(gid);
+                    }
+                    let mut tmp = GlyphOutline::default();
+                    if cff.glyph_outline(gid, &mut tmp) && !tmp.segs.is_empty() {
+                        return u32::from(gid);
+                    }
+                    if matched_gid.is_none() {
+                        matched_gid = Some(gid);
+                    }
+                }
+                if !cff.has_custom_charset() && code != b' ' {
+                    let raw_gid = u16::from(code);
+                    if raw_gid < cff.num_glyphs() {
+                        let mut tmp = GlyphOutline::default();
+                        if cff.glyph_outline(raw_gid, &mut tmp) && !tmp.segs.is_empty() {
+                            return u32::from(raw_gid);
+                        }
+                    }
+                }
+                u32::from(matched_gid.unwrap_or(u16::from(code)))
+            }
+            FontFace::Type1(t1) => {
+                if let Some(name) = self.encoding.name_for_code(code)
+                    && let Some(gid) = t1.gid_by_name(name)
+                {
+                    return u32::from(gid);
+                }
+                if let Some(gid) = t1.gid_by_code(code) {
+                    return u32::from(gid);
+                }
+                if !self.encoding.has_explicit_encoding
+                    && let Some(name) = winansi_code_to_name(code)
+                    && let Some(gid) = t1.gid_by_name(name)
+                {
+                    return u32::from(gid);
+                }
+                u32::from(code)
+            }
+            FontFace::BuiltinFallback => u32::from(code),
+        }
+    }
+
+    /// Decodes a PDF content-stream string into glyph IDs and advances in 1000-unit em space.
+    pub fn decode_string(&self, bytes: &[u8], out: &mut Vec<DecodedGlyph>) {
+        out.clear();
+        if self.is_type0
+            && let Some(cmap) = &self.cid_cmap
+        {
+            let metrics = self.cid_metrics.as_ref();
+            let vertical = cmap.is_vertical;
+            let mut pos = 0usize;
+            while pos < bytes.len() {
+                let Some((code, consumed, cid)) = cmap.decode_next(&bytes[pos..]) else {
+                    break;
+                };
+                if consumed == 0 {
+                    break;
+                }
+                pos += consumed;
+                let gid = match &self.face {
+                    FontFace::Cff(cff) if cff.is_cid() => {
+                        cff.gid_by_cid(cid).map(u32::from).unwrap_or(0)
+                    }
+                    _ => {
+                        let mapped = metrics.map(|m| m.map_cid_to_gid(cid)).unwrap_or(cid);
+                        u32::from(mapped)
+                    }
+                };
+                let (adv_x, adv_y, orig_x, orig_y) = if vertical {
+                    let (w1y, vx, vy) = metrics
+                        .map(|m| m.vertical_metrics(cid))
+                        .unwrap_or((-1000.0, 500.0, 880.0));
+                    (0.0, w1y, vx, vy)
+                } else {
+                    let w0 = metrics.map(|m| m.width_w0(cid)).unwrap_or(1000.0);
+                    (w0, 0.0, 0.0, 0.0)
+                };
+                out.push(DecodedGlyph {
+                    char_code: code,
+                    gid,
+                    advance_x_1000: adv_x,
+                    advance_y_1000: adv_y,
+                    origin_x_1000: orig_x,
+                    origin_y_1000: orig_y,
+                    is_vertical: vertical,
+                });
+            }
+            return;
+        }
+
+        out.reserve(bytes.len());
+        for &b in bytes {
+            let gid = self.resolve_simple_gid(b);
+            let adv_x = self.simple_width_1000(b, gid);
+            out.push(DecodedGlyph {
+                char_code: u32::from(b),
+                gid,
+                advance_x_1000: adv_x,
+                advance_y_1000: 0.0,
+                origin_x_1000: 0.0,
+                origin_y_1000: 0.0,
+                is_vertical: false,
+            });
+        }
+    }
+
+    /// Extracts the outline for a resolved face glyph ID (`DecodedGlyph::gid`).
+    #[inline]
+    pub fn glyph_outline_by_gid(&self, gid: u32, out: &mut GlyphOutline) -> bool {
+        match &self.face {
+            FontFace::TrueType(tt) => u16::try_from(gid)
+                .map(|g| tt.glyph_outline(g, out))
+                .unwrap_or(false),
+            FontFace::SystemTrueType(tt) => u16::try_from(gid)
+                .map(|g| tt.glyph_outline(g, out))
+                .unwrap_or(false),
+            FontFace::Cff(cff) => u16::try_from(gid)
+                .map(|g| cff.glyph_outline(g, out))
+                .unwrap_or(false),
+            FontFace::Type1(t1) => u16::try_from(gid)
+                .map(|g| t1.glyph_outline(g, out))
+                .unwrap_or(false),
+            FontFace::BuiltinFallback => builtin_glyph_outline(gid, out),
+        }
+    }
 }
 
 /// Per-page font table indexed by `font_id` (`u16`).
@@ -2695,7 +6420,10 @@ impl FontRegistry {
 
     /// Registers `face` and optional `to_unicode` CMap at `font_id`.
     pub fn register(&mut self, font_id: u16, face: FontFace, to_unicode: Option<ToUnicodeCMap>) {
-        self.register_arc(font_id, Arc::new(RegisteredFont { face, to_unicode }));
+        self.register_arc(
+            font_id,
+            Arc::new(RegisteredFont::from_face(face, to_unicode)),
+        );
     }
 
     /// Registers a shared `Arc<RegisteredFont>` at `font_id` with zero byte copying.
@@ -2721,7 +6449,7 @@ impl FontRegistry {
             .and_then(Option::as_deref)
     }
 
-    /// Resolves `/ToUnicode` and `/FontDescriptor -> /FontFile2 | /FontFile3` for each `FontEntry`.
+    /// Resolves `/ToUnicode` and `/FontDescriptor -> /FontFile | /FontFile2 | /FontFile3` for each `FontEntry`.
     ///
     /// Unembedded or unsupported fonts gracefully fall back to [`FontFace::BuiltinFallback`].
     #[inline(never)]
@@ -2737,10 +6465,7 @@ impl FontRegistry {
             };
             let loaded = match entry.obj_ref {
                 Some(font_ref) => load_single_font(doc, font_ref, arena),
-                None => RegisteredFont {
-                    face: FontFace::BuiltinFallback,
-                    to_unicode: None,
-                },
+                None => load_inline_base_font(entry.base_font_bytes()),
             };
             self.register_arc(font_id, Arc::new(loaded));
         }
@@ -2748,12 +6473,319 @@ impl FontRegistry {
     }
 }
 
-#[inline(never)]
-fn load_single_font<'d>(doc: &PdfDoc<'d>, font_ref: ObjRef, arena: &PageArena) -> RegisteredFont {
-    let mut face = FontFace::BuiltinFallback;
-    let mut to_unicode = None;
+fn parse_simple_encoding<'d>(
+    doc: &PdfDoc<'d>,
+    font_res: ResolvedObj<'_>,
+    arena: &PageArena,
+) -> SimpleEncoding {
+    let mut enc = SimpleEncoding::default();
+    let Some(enc_obj) = font_res.obj.dict_get(font_res.backing, b"Encoding") else {
+        return enc;
+    };
+    let Ok(enc_res) = doc.resolve_obj(enc_obj, font_res.backing, arena) else {
+        return enc;
+    };
+    if let Some(name) = enc_res.obj.as_name(enc_res.backing) {
+        enc.has_explicit_encoding = true;
+        enc.base = match name {
+            b"WinAnsiEncoding" => BaseEncoding::WinAnsi,
+            b"MacRomanEncoding" => BaseEncoding::MacRoman,
+            b"StandardEncoding" => BaseEncoding::Standard,
+            _ => BaseEncoding::None,
+        };
+        return enc;
+    }
+    enc.has_explicit_encoding = true;
+    if let Some(base_obj) = enc_res.obj.dict_get(enc_res.backing, b"BaseEncoding")
+        && let Ok(base_res) = doc.resolve_obj(base_obj, enc_res.backing, arena)
+        && let Some(bname) = base_res.obj.as_name(base_res.backing)
+    {
+        enc.base = match bname {
+            b"WinAnsiEncoding" => BaseEncoding::WinAnsi,
+            b"MacRomanEncoding" => BaseEncoding::MacRoman,
+            b"StandardEncoding" => BaseEncoding::Standard,
+            _ => BaseEncoding::None,
+        };
+    }
+    if let Some(diff_obj) = enc_res.obj.dict_get(enc_res.backing, b"Differences")
+        && let Ok(diff_res) = doc.resolve_obj(diff_obj, enc_res.backing, arena)
+        && let Some(arr) = diff_res.obj.as_array()
+    {
+        let mut cur_code: Option<u8> = None;
+        for &item in arr {
+            let Ok(item_res) = doc.resolve_obj(item, diff_res.backing, arena) else {
+                continue;
+            };
+            if let Some(n) = item_res.obj.as_int() {
+                if (0..=255).contains(&n) {
+                    cur_code = Some(n as u8);
+                } else {
+                    cur_code = None;
+                }
+            } else if let Some(name_b) = item_res.obj.as_name(item_res.backing)
+                && let Some(c) = cur_code
+            {
+                if let Ok(s) = core::str::from_utf8(name_b) {
+                    enc.differences.push((c, s.to_owned()));
+                }
+                cur_code = c.checked_add(1);
+            }
+        }
+        enc.differences.sort_by_key(|&(c, _)| c);
+        enc.differences.dedup_by_key(|e| e.0);
+    }
+    enc
+}
 
-    if let Ok(font_res) = doc.resolve_ref(font_ref, arena) {
+fn load_cid_cmap_recursive<'d>(
+    doc: &PdfDoc<'d>,
+    enc_res: ResolvedObj<'_>,
+    arena: &PageArena,
+    depth: u8,
+) -> Option<CidCMap> {
+    if depth > MAX_USECMAP_DEPTH {
+        return None;
+    }
+    if let Some(name) = enc_res.obj.as_name(enc_res.backing) {
+        return CidCMap::from_predefined_name(name);
+    }
+    let stm = enc_res.obj.as_stream()?;
+    let decoded = doc
+        .decode_stream(stm, enc_res.backing, arena, MAX_CMAP_STREAM_BYTES)
+        .ok()?;
+    let mut cmap = CidCMap::parse(&decoded).ok()?;
+    if let Some(use_obj) = enc_res.obj.dict_get(enc_res.backing, b"UseCMap")
+        && let Ok(use_res) = doc.resolve_obj(use_obj, enc_res.backing, arena)
+        && let Some(parent) = load_cid_cmap_recursive(doc, use_res, arena, depth + 1)
+    {
+        cmap.merge_parent(&parent);
+    }
+    Some(cmap)
+}
+
+fn parse_cid_w_array<'d>(
+    doc: &PdfDoc<'d>,
+    w_res: ResolvedObj<'_>,
+    arena: &PageArena,
+    out: &mut Vec<(u16, u16, f32)>,
+) {
+    let Some(arr) = w_res.obj.as_array() else {
+        return;
+    };
+    let mut i = 0usize;
+    while i + 1 < arr.len() && out.len() < MAX_CMAP_ENTRIES {
+        let Ok(c1_res) = doc.resolve_obj(arr[i], w_res.backing, arena) else {
+            break;
+        };
+        let Some(c1_i) = c1_res.obj.as_int() else {
+            i += 1;
+            continue;
+        };
+        let Ok(c1) = u16::try_from(c1_i) else {
+            i += 1;
+            continue;
+        };
+        let Ok(next_res) = doc.resolve_obj(arr[i + 1], w_res.backing, arena) else {
+            break;
+        };
+        if let Some(widths) = next_res.obj.as_array() {
+            for (k, &wo) in widths.iter().enumerate() {
+                if let Ok(wr) = doc.resolve_obj(wo, next_res.backing, arena)
+                    && let Some(wf) = wr.obj.as_f64()
+                    && wf.is_finite()
+                {
+                    let cid = c1.saturating_add(k.min(u16::MAX as usize) as u16);
+                    out.push((cid, cid, wf as f32));
+                }
+            }
+            i += 2;
+        } else if i + 2 < arr.len() {
+            let Ok(w_val_res) = doc.resolve_obj(arr[i + 2], w_res.backing, arena) else {
+                break;
+            };
+            if let (Some(c2_i), Some(wf)) = (next_res.obj.as_int(), w_val_res.obj.as_f64())
+                && let Ok(c2) = u16::try_from(c2_i)
+                && c2 >= c1
+                && wf.is_finite()
+            {
+                out.push((c1, c2, wf as f32));
+            }
+            i += 3;
+        } else {
+            break;
+        }
+    }
+}
+
+fn parse_cid_w2_array<'d>(
+    doc: &PdfDoc<'d>,
+    w2_res: ResolvedObj<'_>,
+    arena: &PageArena,
+    out: &mut Vec<(u16, u16, f32, f32, f32)>,
+) {
+    let Some(arr) = w2_res.obj.as_array() else {
+        return;
+    };
+    let mut i = 0usize;
+    while i + 1 < arr.len() && out.len() < MAX_CMAP_ENTRIES {
+        let Ok(c1_res) = doc.resolve_obj(arr[i], w2_res.backing, arena) else {
+            break;
+        };
+        let Some(c1_i) = c1_res.obj.as_int() else {
+            i += 1;
+            continue;
+        };
+        let Ok(c1) = u16::try_from(c1_i) else {
+            i += 1;
+            continue;
+        };
+        let Ok(next_res) = doc.resolve_obj(arr[i + 1], w2_res.backing, arena) else {
+            break;
+        };
+        if let Some(sub) = next_res.obj.as_array() {
+            let mut k = 0usize;
+            let mut idx = 0u16;
+            while k + 2 < sub.len() {
+                if let (Ok(wy), Ok(vx), Ok(vy)) = (
+                    doc.resolve_obj(sub[k], next_res.backing, arena),
+                    doc.resolve_obj(sub[k + 1], next_res.backing, arena),
+                    doc.resolve_obj(sub[k + 2], next_res.backing, arena),
+                ) && let (Some(wy_f), Some(vx_f), Some(vy_f)) =
+                    (wy.obj.as_f64(), vx.obj.as_f64(), vy.obj.as_f64())
+                {
+                    let cid = c1.saturating_add(idx);
+                    out.push((cid, cid, wy_f as f32, vx_f as f32, vy_f as f32));
+                }
+                k += 3;
+                idx = idx.saturating_add(1);
+            }
+            i += 2;
+        } else if i + 4 < arr.len() {
+            if let (Ok(wy), Ok(vx), Ok(vy)) = (
+                doc.resolve_obj(arr[i + 2], w2_res.backing, arena),
+                doc.resolve_obj(arr[i + 3], w2_res.backing, arena),
+                doc.resolve_obj(arr[i + 4], w2_res.backing, arena),
+            ) && let (Some(c2_i), Some(wy_f), Some(vx_f), Some(vy_f)) = (
+                next_res.obj.as_int(),
+                wy.obj.as_f64(),
+                vx.obj.as_f64(),
+                vy.obj.as_f64(),
+            ) && let Ok(c2) = u16::try_from(c2_i)
+                && c2 >= c1
+            {
+                out.push((c1, c2, wy_f as f32, vx_f as f32, vy_f as f32));
+            }
+            i += 5;
+        } else {
+            break;
+        }
+    }
+}
+
+fn parse_cid_metrics<'d>(
+    doc: &PdfDoc<'d>,
+    font_res: ResolvedObj<'_>,
+    arena: &PageArena,
+) -> CidFontMetrics {
+    let mut metrics = CidFontMetrics::default();
+    let Some(desc_raw) = font_res.obj.dict_get(font_res.backing, b"DescendantFonts") else {
+        return metrics;
+    };
+    let Ok(desc_res) = doc.resolve_obj(desc_raw, font_res.backing, arena) else {
+        return metrics;
+    };
+    let Some(first_cid) = desc_res.obj.as_array().and_then(|a| a.first().copied()) else {
+        return metrics;
+    };
+    let Ok(cid_res) = doc.resolve_obj(first_cid, desc_res.backing, arena) else {
+        return metrics;
+    };
+
+    if let Some(dw_obj) = cid_res.obj.dict_get(cid_res.backing, b"DW")
+        && let Ok(dw_res) = doc.resolve_obj(dw_obj, cid_res.backing, arena)
+        && let Some(dw) = dw_res.obj.as_f64()
+        && dw.is_finite()
+    {
+        metrics.dw = dw as f32;
+    }
+    if let Some(w_obj) = cid_res.obj.dict_get(cid_res.backing, b"W")
+        && let Ok(w_res) = doc.resolve_obj(w_obj, cid_res.backing, arena)
+    {
+        parse_cid_w_array(doc, w_res, arena, &mut metrics.w);
+    }
+    if let Some(dw2_obj) = cid_res.obj.dict_get(cid_res.backing, b"DW2")
+        && let Ok(dw2_res) = doc.resolve_obj(dw2_obj, cid_res.backing, arena)
+        && let Some(arr) = dw2_res.obj.as_array()
+        && arr.len() >= 2
+        && let (Ok(r0), Ok(r1)) = (
+            doc.resolve_obj(arr[0], dw2_res.backing, arena),
+            doc.resolve_obj(arr[1], dw2_res.backing, arena),
+        )
+        && let (Some(v0), Some(v1)) = (r0.obj.as_f64(), r1.obj.as_f64())
+    {
+        metrics.dw2 = [v0 as f32, v1 as f32];
+    }
+    if let Some(w2_obj) = cid_res.obj.dict_get(cid_res.backing, b"W2")
+        && let Ok(w2_res) = doc.resolve_obj(w2_obj, cid_res.backing, arena)
+    {
+        parse_cid_w2_array(doc, w2_res, arena, &mut metrics.w2);
+    }
+    if let Some(map_obj) = cid_res.obj.dict_get(cid_res.backing, b"CIDToGIDMap")
+        && let Ok(map_res) = doc.resolve_obj(map_obj, cid_res.backing, arena)
+        && let Some(stm) = map_res.obj.as_stream()
+        && let Ok(decoded) = doc.decode_stream(stm, map_res.backing, arena, MAX_CMAP_STREAM_BYTES)
+    {
+        let n = decoded.len() / 2;
+        let mut table = Vec::with_capacity(n);
+        let (chunks, _) = decoded.as_chunks::<2>();
+        for chunk in chunks {
+            table.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+        }
+        metrics.cid_to_gid_map = Some(table);
+    }
+    metrics
+}
+
+fn load_inline_base_font(base_font: &[u8]) -> RegisteredFont {
+    let mut reg = RegisteredFont::from_face(FontFace::BuiltinFallback, None);
+    if !base_font.is_empty() {
+        reg.base_font = base_font.to_vec();
+        if let Some(sys_tt) = load_system_fallback_font(base_font) {
+            reg.face = FontFace::SystemTrueType(sys_tt);
+        }
+    }
+    reg
+}
+
+/// Loads a [`RegisteredFont`] from a direct or indirect PDF font object.
+#[inline(never)]
+pub fn load_font_from_obj<'d>(
+    doc: &PdfDoc<'d>,
+    font_obj: PdfObj<'_>,
+    backing: &[u8],
+    arena: &PageArena,
+) -> RegisteredFont {
+    let mut reg = RegisteredFont::from_face(FontFace::BuiltinFallback, None);
+
+    if let Ok(font_res) = doc.resolve_obj(font_obj, backing, arena) {
+        if let Some(sub_obj) = font_res.obj.dict_get(font_res.backing, b"Subtype")
+            && let Ok(sub_res) = doc.resolve_obj(sub_obj, font_res.backing, arena)
+            && let Some(sub_name) = sub_res.obj.as_name(sub_res.backing)
+        {
+            if sub_name == b"Type0" {
+                reg.is_type0 = true;
+            } else if sub_name == b"Type3" {
+                reg.is_type3 = true;
+            }
+        }
+
+        if let Some(bf_obj) = font_res.obj.dict_get(font_res.backing, b"BaseFont")
+            && let Ok(bf_res) = doc.resolve_obj(bf_obj, font_res.backing, arena)
+            && let Some(base_name) = bf_res.obj.as_name(bf_res.backing)
+        {
+            reg.base_font = base_name.to_vec();
+        }
+
         if let Some(tu_obj) = font_res.obj.dict_get(font_res.backing, b"ToUnicode")
             && let Ok(tu_res) = doc.resolve_obj(tu_obj, font_res.backing, arena)
             && let Some(tu_stm) = tu_res.obj.as_stream()
@@ -2761,10 +6793,51 @@ fn load_single_font<'d>(doc: &PdfDoc<'d>, font_ref: ObjRef, arena: &PageArena) -
                 doc.decode_stream(tu_stm, tu_res.backing, arena, MAX_CMAP_STREAM_BYTES)
             && let Ok(parsed_cmap) = ToUnicodeCMap::parse(&decoded)
         {
-            to_unicode = Some(parsed_cmap);
+            reg.to_unicode = Some(parsed_cmap);
+        }
+
+        if reg.is_type0 {
+            if let Some(enc_obj) = font_res.obj.dict_get(font_res.backing, b"Encoding")
+                && let Ok(enc_res) = doc.resolve_obj(enc_obj, font_res.backing, arena)
+            {
+                reg.cid_cmap = load_cid_cmap_recursive(doc, enc_res, arena, 0);
+            }
+            reg.cid_metrics = Some(parse_cid_metrics(doc, font_res, arena));
+        } else {
+            reg.encoding = parse_simple_encoding(doc, font_res, arena);
+            if let Some(fc_obj) = font_res.obj.dict_get(font_res.backing, b"FirstChar")
+                && let Ok(fc_res) = doc.resolve_obj(fc_obj, font_res.backing, arena)
+                && let Some(fc) = fc_res.obj.as_int()
+                && (0..=255).contains(&fc)
+            {
+                reg.first_char = fc as u8;
+            }
+            if let Some(w_obj) = font_res.obj.dict_get(font_res.backing, b"Widths")
+                && let Ok(w_res) = doc.resolve_obj(w_obj, font_res.backing, arena)
+                && let Some(arr) = w_res.obj.as_array()
+            {
+                reg.widths.reserve(arr.len().min(256));
+                for &wo in arr.iter().take(256) {
+                    if let Ok(wr) = doc.resolve_obj(wo, w_res.backing, arena)
+                        && let Some(wf) = wr.obj.as_f64()
+                    {
+                        reg.widths.push(wf as f32);
+                    } else {
+                        reg.widths.push(0.0);
+                    }
+                }
+            }
         }
 
         if let Some(desc_res) = resolve_font_descriptor(doc, font_res, arena) {
+            if let Some(fl_obj) = desc_res.obj.dict_get(desc_res.backing, b"Flags")
+                && let Ok(fl_res) = doc.resolve_obj(fl_obj, desc_res.backing, arena)
+                && let Some(flags) = fl_res.obj.as_int()
+            {
+                // Bit 3 (1-based) = mask 4 is Symbolic; Bit 6 (mask 32) is Nonsymbolic
+                reg.is_symbolic = (flags & 4) != 0;
+            }
+
             if let Some(ff2) = desc_res.obj.dict_get(desc_res.backing, b"FontFile2")
                 && let Ok(stm_res) = doc.resolve_obj(ff2, desc_res.backing, arena)
                 && let Some(stm) = stm_res.obj.as_stream()
@@ -2772,7 +6845,7 @@ fn load_single_font<'d>(doc: &PdfDoc<'d>, font_ref: ObjRef, arena: &PageArena) -
                     doc.decode_stream(stm, stm_res.backing, arena, MAX_FONT_STREAM_BYTES)
                 && let Ok(tt) = TrueTypeFont::parse(&bytes)
             {
-                face = FontFace::TrueType(tt);
+                reg.face = FontFace::TrueType(tt);
             } else if let Some(ff3) = desc_res.obj.dict_get(desc_res.backing, b"FontFile3")
                 && let Ok(stm_res) = doc.resolve_obj(ff3, desc_res.backing, arena)
                 && let Some(stm) = stm_res.obj.as_stream()
@@ -2780,23 +6853,51 @@ fn load_single_font<'d>(doc: &PdfDoc<'d>, font_ref: ObjRef, arena: &PageArena) -
                     doc.decode_stream(stm, stm_res.backing, arena, MAX_FONT_STREAM_BYTES)
             {
                 if let Ok(tt) = TrueTypeFont::parse(&bytes) {
-                    face = FontFace::TrueType(tt);
+                    reg.face = FontFace::TrueType(tt);
                 } else if let Ok(cff) = CffFont::parse(&bytes) {
-                    face = FontFace::Cff(cff);
+                    reg.face = FontFace::Cff(cff);
+                }
+            } else if let Some(ff1) = desc_res.obj.dict_get(desc_res.backing, b"FontFile")
+                && let Ok(stm_res) = doc.resolve_obj(ff1, desc_res.backing, arena)
+                && let Some(stm) = stm_res.obj.as_stream()
+                && let Ok(bytes) =
+                    doc.decode_stream(stm, stm_res.backing, arena, MAX_FONT_STREAM_BYTES)
+            {
+                let length1 = stm_res
+                    .obj
+                    .dict_get(stm_res.backing, b"Length1")
+                    .and_then(|o| doc.resolve_obj(o, stm_res.backing, arena).ok())
+                    .and_then(|r| r.obj.as_int())
+                    .and_then(|v| usize::try_from(v).ok());
+                let length2 = stm_res
+                    .obj
+                    .dict_get(stm_res.backing, b"Length2")
+                    .and_then(|o| doc.resolve_obj(o, stm_res.backing, arena).ok())
+                    .and_then(|r| r.obj.as_int())
+                    .and_then(|v| usize::try_from(v).ok());
+                if let Ok(t1) = Type1Font::parse(&bytes, length1, length2) {
+                    reg.face = FontFace::Type1(t1);
                 }
             }
         }
-        if matches!(face, FontFace::BuiltinFallback)
-            && let Some(bf_obj) = font_res.obj.dict_get(font_res.backing, b"BaseFont")
-            && let Ok(bf_res) = doc.resolve_obj(bf_obj, font_res.backing, arena)
-            && let Some(base_name) = bf_res.obj.as_name(bf_res.backing)
-            && let Some(sys_tt) = load_system_fallback_font(base_name)
+        if matches!(reg.face, FontFace::BuiltinFallback)
+            && !reg.base_font.is_empty()
+            && !reg.is_type3
+            && let Some(sys_tt) = load_system_fallback_font(&reg.base_font)
         {
-            face = FontFace::SystemTrueType(sys_tt);
+            reg.face = FontFace::SystemTrueType(sys_tt);
         }
     }
 
-    RegisteredFont { face, to_unicode }
+    reg
+}
+
+#[inline(never)]
+fn load_single_font<'d>(doc: &PdfDoc<'d>, font_ref: ObjRef, arena: &PageArena) -> RegisteredFont {
+    let Ok(font_res) = doc.resolve_ref(font_ref, arena) else {
+        return RegisteredFont::from_face(FontFace::BuiltinFallback, None);
+    };
+    load_font_from_obj(doc, font_res.obj, font_res.backing, arena)
 }
 
 #[inline(never)]
@@ -2912,6 +7013,34 @@ impl DocumentFontCache {
         }
     }
 
+    /// Returns a cached or newly loaded `Arc<RegisteredFont>` for `obj_ref`.
+    #[inline(never)]
+    pub fn get_or_load_arc<'d>(
+        &mut self,
+        doc: &PdfDoc<'d>,
+        obj_ref: ObjRef,
+        arena: &PageArena,
+    ) -> Arc<RegisteredFont> {
+        let key = (obj_ref.num, obj_ref.generation);
+        match self
+            .entries
+            .binary_search_by_key(&key, |(r, _)| (r.num, r.generation))
+        {
+            Ok(pos) => Arc::clone(&self.entries[pos].1),
+            Err(insert_pos) => {
+                let loaded = Arc::new(load_single_font(doc, obj_ref, arena));
+                if self.entries.len() >= self.max_entries {
+                    self.entries.clear();
+                    self.entries.push((obj_ref, Arc::clone(&loaded)));
+                } else {
+                    self.entries
+                        .insert(insert_pos, (obj_ref, Arc::clone(&loaded)));
+                }
+                loaded
+            }
+        }
+    }
+
     /// Populates `out` for a page's `fonts`, reusing cached `Arc<RegisteredFont>` handles.
     #[inline(never)]
     pub fn load_into_registry<'d>(
@@ -2927,27 +7056,13 @@ impl DocumentFontCache {
                 break;
             };
             let Some(font_ref) = entry.obj_ref else {
-                out.register(font_id, FontFace::BuiltinFallback, None);
+                out.register_arc(
+                    font_id,
+                    Arc::new(load_inline_base_font(entry.base_font_bytes())),
+                );
                 continue;
             };
-            let key = (font_ref.num, font_ref.generation);
-            let arc = match self
-                .entries
-                .binary_search_by_key(&key, |(r, _)| (r.num, r.generation))
-            {
-                Ok(pos) => Arc::clone(&self.entries[pos].1),
-                Err(insert_pos) => {
-                    let loaded = Arc::new(load_single_font(doc, font_ref, arena));
-                    if self.entries.len() >= self.max_entries {
-                        self.entries.clear();
-                        self.entries.push((font_ref, Arc::clone(&loaded)));
-                    } else {
-                        self.entries
-                            .insert(insert_pos, (font_ref, Arc::clone(&loaded)));
-                    }
-                    loaded
-                }
-            };
+            let arc = self.get_or_load_arc(doc, font_ref, arena);
             out.register_arc(font_id, arc);
         }
     }
@@ -3057,11 +7172,14 @@ impl GlyphAtlas {
 
     /// Returns a cached glyph or rasterizes and shelf-packs it into the atlas.
     ///
+    /// When `is_raw_gid` is `true`, `key.glyph_id` is treated as a resolved face GID
+    /// (e.g. `GLYPH_FLAG_RAW_GID`) and outlined via [`RegisteredFont::glyph_outline_by_gid`].
     /// When the atlas is full, clears existing entries and increments `resets()` so
     /// heap usage remains strictly bounded.
-    pub fn get_or_rasterize(
+    pub fn get_or_rasterize_gid(
         &mut self,
         key: GlyphKey,
+        is_raw_gid: bool,
         registry: &FontRegistry,
     ) -> Option<AtlasGlyph> {
         if let Ok(idx) = self.entries.binary_search_by_key(&key, |e| e.0) {
@@ -3069,7 +7187,9 @@ impl GlyphAtlas {
         }
 
         let font = registry.get(key.font_id)?;
-        let has_outline = if matches!(font.face, FontFace::SystemTrueType(_)) {
+        let has_outline = if is_raw_gid {
+            font.glyph_outline_by_gid(key.glyph_id, &mut self.outline_scratch)
+        } else if matches!(font.face, FontFace::SystemTrueType(_)) {
             let cp = font
                 .to_unicode
                 .as_ref()
@@ -3135,6 +7255,16 @@ impl GlyphAtlas {
             .unwrap_or_else(|i| i);
         self.entries.insert(insert_idx, (key, ag));
         Some(ag)
+    }
+
+    /// Returns a cached glyph or rasterizes and shelf-packs it into the atlas.
+    #[inline]
+    pub fn get_or_rasterize(
+        &mut self,
+        key: GlyphKey,
+        registry: &FontRegistry,
+    ) -> Option<AtlasGlyph> {
+        self.get_or_rasterize_gid(key, false, registry)
     }
 
     /// Returns the 8-bit alpha slice for `row` (`0..g.height`) of glyph `g`.
@@ -3656,5 +7786,324 @@ endcmap
         let rg = rasterize_outline_to_alpha(&outline, 18.0, &mut alpha).expect("rasterized A");
         assert!(rg.width > 0 && rg.height > 0);
         assert!(alpha.iter().any(|&a| a > 128));
+    }
+
+    #[test]
+    fn truetype_post_and_symbol_cmap_resolution() {
+        // Test post Format 2.0 parsing with swapped names (like post_cambiada.pdf)
+        let mut post = vec![0u8; 32];
+        post[0..4].copy_from_slice(&0x0002_0000u32.to_be_bytes());
+        push_u16(&mut post, 3); // numGlyphs = 3
+        push_u16(&mut post, 0); // gid 0 -> .notdef
+        push_u16(&mut post, 258); // gid 1 -> "B" (swapped!)
+        push_u16(&mut post, 259); // gid 2 -> "A" (swapped!)
+        post.push(1);
+        post.push(b'B');
+        post.push(1);
+        post.push(b'A');
+        let names = parse_post_table(&post, 3);
+        assert!(names.binary_search_by(|(n, _)| n.as_str().cmp("A")).is_ok());
+        assert!(names.binary_search_by(|(n, _)| n.as_str().cmp("B")).is_ok());
+        let a_gid = names
+            .binary_search_by(|(n, _)| n.as_str().cmp("A"))
+            .map(|i| names[i].1)
+            .unwrap();
+        assert_eq!(a_gid, 2);
+
+        // Ensure non-symbolic RegisteredFont prefers Unicode cmap (3,1) over swapped post names
+        let ttf_bytes = build_synthetic_ttf();
+        let mut tt = TrueTypeFont::parse(&ttf_bytes).expect("valid ttf");
+        tt.post_names = names;
+        let mut reg = RegisteredFont::from_face(FontFace::TrueType(tt), None);
+        reg.encoding = SimpleEncoding {
+            base: BaseEncoding::WinAnsi,
+            differences: Vec::new(),
+            has_explicit_encoding: true,
+        };
+        reg.is_symbolic = false;
+        let mut decoded = Vec::new();
+        reg.decode_string(b"A", &mut decoded);
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].gid, 1); // cmap (3,1) gives GID 1, NOT swapped post GID 2
+    }
+
+    #[test]
+    fn cff_charset_and_string_index() {
+        // Real CFF payload structure matching fuente_cff.pdf:
+        // String INDEX = ["box"], charset Format 0 mapping gid 1 -> SID 391 ("box")
+        let cs0 = [14u8]; // .notdef
+        let cs1 = [
+            100 + 139, // 100
+            139,       // 0
+            21,        // rmoveto
+            28,
+            0x01,
+            0xF4, // 500
+            6,    // hlineto
+            28,
+            0x01,
+            0xF4, // 500
+            7,    // vlineto
+            14,   // endchar
+        ];
+        let cs_index = build_cff_index(&[&cs0, &cs1]);
+        let charset = [0u8, 0x01, 0x87]; // Format 0, SID 391 (0x0187)
+        let priv_dict = [28, 0x03, 0xE8, 20]; // defaultWidthX = 1000
+        let name_idx = build_cff_index(&[b"Caja"]);
+        let string_idx = build_cff_index(&[b"box"]);
+        let gsubr_idx = build_cff_index(&[]);
+
+        let make_top = |cs_off: i32, ch_off: i32, pr_off: i32| -> Vec<u8> {
+            let mut d = Vec::new();
+            d.push(28);
+            push_i16(&mut d, ch_off as i16);
+            d.push(15); // charset
+            d.push(28);
+            push_i16(&mut d, cs_off as i16);
+            d.push(17); // CharStrings
+            d.push(28);
+            push_i16(&mut d, priv_dict.len() as i16);
+            d.push(28);
+            push_i16(&mut d, pr_off as i16);
+            d.push(18); // Private
+            d
+        };
+
+        let dummy_top = build_cff_index(&[&make_top(0, 0, 0)]);
+        let cs_off = 4 + name_idx.len() + dummy_top.len() + string_idx.len() + gsubr_idx.len();
+        let ch_off = cs_off + cs_index.len();
+        let pr_off = ch_off + charset.len();
+        let top_idx = build_cff_index(&[&make_top(cs_off as i32, ch_off as i32, pr_off as i32)]);
+
+        let mut cff_bytes = vec![1, 0, 4, 1];
+        cff_bytes.extend_from_slice(&name_idx);
+        cff_bytes.extend_from_slice(&top_idx);
+        cff_bytes.extend_from_slice(&string_idx);
+        cff_bytes.extend_from_slice(&gsubr_idx);
+        cff_bytes.extend_from_slice(&cs_index);
+        cff_bytes.extend_from_slice(&charset);
+        cff_bytes.extend_from_slice(&priv_dict);
+
+        let cff = CffFont::parse(&cff_bytes).expect("valid cff with charset");
+        assert_eq!(cff.gid_by_name("box"), Some(1));
+        assert_eq!(cff.units_per_em(), 1000.0);
+
+        let mut reg = RegisteredFont::from_face(FontFace::Cff(cff), None);
+        reg.encoding = SimpleEncoding {
+            base: BaseEncoding::None,
+            differences: vec![(65, "box".to_owned())],
+            has_explicit_encoding: true,
+        };
+        let mut decoded = Vec::new();
+        reg.decode_string(b"A", &mut decoded);
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].gid, 1);
+    }
+
+    #[test]
+    fn type1_eexec_and_charstring_exec() {
+        let encrypt = |plain: &[u8], mut r: u16| -> Vec<u8> {
+            let mut out = Vec::with_capacity(plain.len());
+            for &p in plain {
+                let c = p ^ ((r >> 8) as u8);
+                r = u16::from(c)
+                    .wrapping_add(r)
+                    .wrapping_mul(52845)
+                    .wrapping_add(22719);
+                out.push(c);
+            }
+            out
+        };
+
+        // CharString for "box": hsbw(0, 1000), rmoveto(0,0), hlineto(500), vlineto(500), closepath, endchar
+        let mut cs_plain = vec![0u8, 0, 0, 0]; // lenIV = 4 random bytes
+        cs_plain.extend_from_slice(&[
+            139, // 0 (sbx)
+            250, 124, // 1000 (wx): (250-247)*256 + 124 + 108 = 1000
+            13,  // hsbw
+            139, 139, 21, // rmoveto(0, 0)
+            248, 136, 6, // hlineto(500): (248-247)*256 + 136 + 108 = 500
+            248, 136, 7,  // vlineto(500)
+            9,  // closepath
+            14, // endchar
+        ]);
+        let cs_enc = encrypt(&cs_plain, 4330);
+
+        let mut priv_plain = b"1234/lenIV 4 def /CharStrings 1 dict dup begin /box ".to_vec();
+        priv_plain.extend_from_slice(format!("{} RD ", cs_enc.len()).as_bytes());
+        priv_plain.extend_from_slice(&cs_enc);
+        priv_plain.extend_from_slice(b" ND end readonly def");
+        let priv_enc = encrypt(&priv_plain, 55665);
+
+        let ascii = b"%!PS-AdobeFont-1.0: Caja\n/FontMatrix [0.001 0 0 0.001 0 0] def\n/Encoding 256 array dup 65 /box put def\ncurrentfile eexec\n";
+        let mut stream = ascii.to_vec();
+        stream.extend_from_slice(&priv_enc);
+
+        let t1 = Type1Font::parse(&stream, Some(ascii.len()), Some(priv_enc.len()))
+            .expect("valid synthetic type1");
+        assert_eq!(t1.units_per_em(), 1000.0);
+        let gid = t1.gid_by_code(65).expect("code 65 -> box");
+        let mut outline = GlyphOutline::default();
+        assert!(t1.glyph_outline(gid, &mut outline));
+        assert_eq!(outline.advance_units, 1000.0);
+        assert!(outline.segs.len() >= 4);
+    }
+
+    #[test]
+    fn type0_cmap_usecmap_predefined_and_identity_v() {
+        let parent_src = b"begincmap 1 begincodespacerange <0000> <FFFF> endcodespacerange 1 begincidrange <484F> <484F> 7 endcidrange endcmap";
+        let child_src = b"begincmap 1 begincodespacerange <0000> <FFFF> endcodespacerange 1 begincidrange <6ACD> <6ACD> 7 endcidrange endcmap";
+        let parent = CidCMap::parse(parent_src).expect("parent cmap");
+        let mut child = CidCMap::parse(child_src).expect("child cmap");
+        child.merge_parent(&parent);
+        assert_eq!(child.decode_next(&[0x48, 0x4F]), Some((0x484F, 2, 7)));
+        assert_eq!(child.decode_next(&[0x6A, 0xCD]), Some((0x6ACD, 2, 7)));
+
+        // Predefined CMaps matching cmap_predefinidos.pdf
+        let gbk = CidCMap::from_predefined_name(b"GBK-EUC-H").unwrap();
+        assert_eq!(gbk.decode_next(&[0xCD, 0xBC]), Some((0xCDBC, 2, 3693)));
+        let b5 = CidCMap::from_predefined_name(b"ETen-B5-H").unwrap();
+        assert_eq!(b5.decode_next(&[0xA6, 0x72]), Some((0xA672, 2, 959)));
+        let ksc = CidCMap::from_predefined_name(b"KSC-EUC-H").unwrap();
+        assert_eq!(ksc.decode_next(&[0xB3, 0xAA]), Some((0xB3AA, 2, 1377)));
+        let sjis = CidCMap::from_predefined_name(b"90ms-RKSJ-H").unwrap();
+        assert_eq!(sjis.decode_next(&[0x96, 0x7B]), Some((0x967B, 2, 3722)));
+
+        // Identity-V vertical metrics
+        let mut reg = RegisteredFont::from_face(FontFace::BuiltinFallback, None);
+        reg.is_type0 = true;
+        reg.cid_cmap = Some(CidCMap::identity(true));
+        reg.cid_metrics = Some(CidFontMetrics::default());
+        assert!(reg.is_vertical());
+        let mut glyphs = Vec::new();
+        reg.decode_string(&[0x00, 0x01], &mut glyphs);
+        assert_eq!(glyphs.len(), 1);
+        assert_eq!(glyphs[0].gid, 1);
+        assert!(glyphs[0].is_vertical);
+        assert_eq!(glyphs[0].origin_x_1000, 500.0);
+        assert_eq!(glyphs[0].origin_y_1000, 880.0);
+        assert_eq!(glyphs[0].advance_y_1000, -1000.0);
+    }
+
+    #[test]
+    fn standard14_widths_and_agl() {
+        assert_eq!(standard14_width(b"Helvetica-Bold", b'M'), Some(833.0));
+        assert_eq!(standard14_width(b"Helvetica-Bold", b'I'), Some(278.0));
+        assert_eq!(standard14_width(b"Courier", b'M'), Some(600.0));
+        assert_eq!(agl_name_to_unicode("A"), Some(0x0041));
+        assert_eq!(agl_name_to_unicode("Euro"), Some(0x20AC));
+        assert_eq!(agl_name_to_unicode("uni0042"), Some(0x0042));
+        assert_eq!(agl_name_to_unicode("u1F600"), Some(0x1F600));
+    }
+
+    #[test]
+    fn inline_font_and_raw_gid_atlas() {
+        let reg = load_inline_base_font(b"Helvetica-Bold");
+        assert_eq!(reg.base_font, b"Helvetica-Bold");
+        let mut decoded = Vec::new();
+        reg.decode_string(b"MI", &mut decoded);
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].advance_x_1000, 833.0);
+        assert_eq!(decoded[1].advance_x_1000, 278.0);
+
+        let mut registry = FontRegistry::new();
+        let gid_m = decoded[0].gid;
+        registry.register_arc(0, Arc::new(reg));
+
+        let mut atlas = GlyphAtlas::new(128, 128);
+        let key = GlyphKey {
+            font_id: 0,
+            glyph_id: gid_m,
+            quantized_size: GlyphKey::quantize_size(24.0),
+        };
+        let ag = atlas.get_or_rasterize_gid(key, true, &registry);
+        assert!(ag.is_some());
+        let ag = ag.unwrap();
+        assert!(ag.width > 0 && ag.height > 0);
+    }
+
+    #[test]
+    fn cff_exponential_subr_bomb_bounded() {
+        fn push_cff_index(items: &[Vec<u8>], out: &mut Vec<u8>) -> CffIndex {
+            let start = out.len();
+            let count = u16::try_from(items.len()).unwrap();
+            out.extend_from_slice(&count.to_be_bytes());
+            out.push(2); // off_size = 2
+            let mut off = 1u16;
+            for item in items {
+                out.extend_from_slice(&off.to_be_bytes());
+                off = off.checked_add(u16::try_from(item.len()).unwrap()).unwrap();
+            }
+            out.extend_from_slice(&off.to_be_bytes());
+            for item in items {
+                out.extend_from_slice(item);
+            }
+            let (idx, end) = CffIndex::parse(out, start).unwrap();
+            assert_eq!(end, out.len());
+            idx
+        }
+
+        const LEVELS: usize = 20;
+        let subr_count = u16::try_from(LEVELS + 1).unwrap();
+        let bias = subr_bias(subr_count); // 107 for count < 1240
+        let mut subrs: Vec<Vec<u8>> = Vec::with_capacity(LEVELS + 1);
+        for i in 0..LEVELS {
+            let raw = (i as i32 + 1) - bias;
+            let enc = u8::try_from(raw + 139).unwrap();
+            // Push bias-adjusted index of (i + 1), callsubr twice, return.
+            subrs.push(vec![enc, 10, enc, 10, 11]);
+        }
+        // Leaf subr: rlineto(1, 0), return.
+        subrs.push(vec![140, 139, 5, 11]);
+
+        let raw_zero = 0i32 - bias;
+        let enc_zero = u8::try_from(raw_zero + 139).unwrap();
+        // Top charstring: rmoveto(0, 0), callsubr(0), endchar.
+        let cs = vec![139, 139, 21, enc_zero, 10, 14];
+
+        let mut data = Vec::new();
+        let charstrings = push_cff_index(&[cs], &mut data);
+        let local_subrs = push_cff_index(&subrs, &mut data);
+
+        let cff = CffFont {
+            data,
+            charstrings,
+            global_subrs: CffIndex::default(),
+            local_subrs,
+            strings: CffIndex::default(),
+            name_to_gid: Vec::new(),
+            cid_to_gid: Vec::new(),
+            encoding: [None; 256],
+            is_cid: false,
+            has_custom_charset: false,
+            font_matrix: [0.001, 0.0, 0.0, 0.001, 0.0, 0.0],
+            units_per_em: 1000.0,
+            default_width_x: 500.0,
+            nominal_width_x: 0.0,
+        };
+
+        let cs_bytes = cff.charstrings.get(&cff.data, 0).unwrap();
+        let mut out = GlyphOutline::default();
+        let mut vm = Type2Vm {
+            cff: &cff,
+            stack: [0.0; MAX_CS_STACK],
+            sp: 0,
+            x: 0.0,
+            y: 0.0,
+            stem_count: 0,
+            has_width: false,
+            width: cff.default_width_x,
+            in_subpath: false,
+            finished: false,
+            ops: 0,
+        };
+
+        let t0 = std::time::Instant::now();
+        let _ = vm.exec(cs_bytes, 0, &mut out);
+        let elapsed = t0.elapsed();
+
+        assert!(elapsed < std::time::Duration::from_millis(250));
+        assert!(out.segs.len() <= MAX_GLYPH_SEGMENTS);
+        assert!(vm.ops <= MAX_CFF_OPS + 1);
     }
 }

@@ -5,7 +5,7 @@ use crate::PdfError;
 use crate::arena::PageArena;
 use crate::pdf::object::{DictEntry, PdfDoc, PdfObj};
 
-const MAX_FUNC_INPUTS: usize = 8;
+const MAX_FUNC_INPUTS: usize = 16;
 const MAX_FUNC_OUTPUTS: usize = 16;
 const MAX_FUNC_DEPTH: u32 = 8;
 const MAX_SAMPLE_BYTES: usize = 8 * 1024 * 1024;
@@ -415,6 +415,17 @@ fn compile_ps4_scan(code: &[u8]) -> Result<Vec<PsOp>, PdfError> {
     Ok(ops)
 }
 
+fn append_ps_block(out: &mut Vec<PsOp>, blk: &[PsOp]) {
+    let base = out.len();
+    for &op in blk {
+        out.push(match op {
+            PsOp::JumpIfFalse(t) => PsOp::JumpIfFalse(t + base),
+            PsOp::Jump(t) => PsOp::Jump(t + base),
+            other => other,
+        });
+    }
+}
+
 fn compile_ps4_block(toks: &[PsToken], pos: &mut usize, depth: u32) -> Result<Vec<PsOp>, PdfError> {
     if depth > 64 {
         return Err(PdfError::RecursionLimitExceeded);
@@ -443,7 +454,7 @@ fn compile_ps4_block(toks: &[PsToken], pos: &mut usize, depth: u32) -> Result<Ve
                         let then_blk = pending_blocks.pop().ok_or(PdfError::InvalidObject)?;
                         let jump_idx = out.len();
                         out.push(PsOp::JumpIfFalse(0));
-                        out.extend_from_slice(&then_blk);
+                        append_ps_block(&mut out, &then_blk);
                         let after = out.len();
                         out[jump_idx] = PsOp::JumpIfFalse(after);
                     }
@@ -452,11 +463,11 @@ fn compile_ps4_block(toks: &[PsToken], pos: &mut usize, depth: u32) -> Result<Ve
                         let then_blk = pending_blocks.pop().ok_or(PdfError::InvalidObject)?;
                         let jfalse_idx = out.len();
                         out.push(PsOp::JumpIfFalse(0));
-                        out.extend_from_slice(&then_blk);
+                        append_ps_block(&mut out, &then_blk);
                         let jend_idx = out.len();
                         out.push(PsOp::Jump(0));
                         let else_start = out.len();
-                        out.extend_from_slice(&else_blk);
+                        append_ps_block(&mut out, &else_blk);
                         let after = out.len();
                         out[jfalse_idx] = PsOp::JumpIfFalse(else_start);
                         out[jend_idx] = PsOp::Jump(after);
@@ -602,41 +613,76 @@ impl PdfFunction {
                 samples,
             } => {
                 let count = decode.len().min(out.len());
-                let mut coords = [0.0f32; MAX_FUNC_INPUTS];
+                let mut lo = [0usize; MAX_FUNC_INPUTS];
+                let mut hi = [0usize; MAX_FUNC_INPUTS];
+                let mut frac = [0.0f32; MAX_FUNC_INPUTS];
+                let mut strides = [1usize; MAX_FUNC_INPUTS];
+                let mut active_dims = [0usize; MAX_FUNC_INPUTS];
+                let mut active_count = 0usize;
+                let mut base_idx = 0usize;
+                let mut stride = 1usize;
+
                 for i in 0..nin {
+                    let s = sizes[i];
                     let (d0, d1) = self.domain[i];
                     let (e0, e1) = encode[i];
-                    let e = lerp_clamp(clamped_in[i], d0, d1, e0, e1);
-                    coords[i] = e.clamp(0.0, (sizes[i] - 1) as f32);
-                }
-                // Multilinear interpolation over up to `nin` dimensions (exact for 1D..4D).
-                let corners = 1usize << nin.min(8);
-                let mut acc = [0.0f32; MAX_FUNC_OUTPUTS];
-                for mask in 0..corners {
-                    let mut weight = 1.0f32;
-                    let mut flat_idx = 0usize;
-                    for d in (0..nin).rev() {
-                        let s = sizes[d];
-                        let lo = (coords[d].floor() as usize).min(s - 1);
-                        let hi = (lo + 1).min(s - 1);
-                        let f = coords[d] - lo as f32;
-                        let pick_hi = ((mask >> d) & 1) != 0;
-                        let idx_d = if pick_hi {
-                            weight *= f;
-                            hi
-                        } else {
-                            weight *= 1.0 - f;
-                            lo
-                        };
-                        flat_idx = flat_idx * s + idx_d;
+                    let e = lerp_clamp(clamped_in[i], d0, d1, e0, e1).clamp(0.0, (s - 1) as f32);
+                    let l = (e.floor() as usize).min(s - 1);
+                    let h = (l + 1).min(s - 1);
+                    let f = e - l as f32;
+                    lo[i] = l;
+                    hi[i] = h;
+                    frac[i] = f;
+                    strides[i] = stride;
+                    base_idx += l * stride;
+                    stride = stride.saturating_mul(s);
+                    if f > 0.0 && l < h {
+                        active_dims[active_count] = i;
+                        active_count += 1;
                     }
-                    if weight <= 0.0 {
-                        continue;
+                }
+
+                // Multilinear interpolation over active (fractional) dimensions, capped at 65,536 corners.
+                const MAX_INTERP_CORNERS: usize = 65_536;
+                let mut acc = [0.0f32; MAX_FUNC_OUTPUTS];
+                if active_count <= 16 && (1usize << active_count) <= MAX_INTERP_CORNERS {
+                    let corners = 1usize << active_count;
+                    for mask in 0..corners {
+                        let mut weight = 1.0f32;
+                        let mut flat_idx = base_idx;
+                        for (a, &d) in active_dims.iter().enumerate().take(active_count) {
+                            if ((mask >> a) & 1) != 0 {
+                                weight *= frac[d];
+                                flat_idx += strides[d];
+                            } else {
+                                weight *= 1.0 - frac[d];
+                            }
+                        }
+                        if weight <= 0.0 {
+                            continue;
+                        }
+                        let base = flat_idx * decode.len();
+                        for (c, slot) in acc[..count].iter_mut().enumerate() {
+                            if let Some(&smp) = samples.get(base + c) {
+                                *slot += (f32::from(smp) / max_sample) * weight;
+                            }
+                        }
+                    }
+                } else {
+                    // Fallback to nearest-neighbor rounding if active corner count exceeds cap.
+                    let mut flat_idx = 0usize;
+                    for i in 0..nin {
+                        let idx_d = if frac[i] >= 0.5 && lo[i] < hi[i] {
+                            hi[i]
+                        } else {
+                            lo[i]
+                        };
+                        flat_idx += idx_d * strides[i];
                     }
                     let base = flat_idx * decode.len();
                     for (c, slot) in acc[..count].iter_mut().enumerate() {
                         if let Some(&smp) = samples.get(base + c) {
-                            *slot += (f32::from(smp) / max_sample) * weight;
+                            *slot = f32::from(smp) / max_sample;
                         }
                     }
                 }
@@ -1036,5 +1082,84 @@ mod tests {
         };
         f_not.eval(&[0.0], &mut out);
         assert_eq!(out[0], 1.0);
+    }
+
+    #[test]
+    fn eval_sampled_13_inputs_exact_multilinear() {
+        // 13-input Type 0 sampled function with Size [2; 13], 3 outputs (like funcion_trece.pdf).
+        // Linear function: out[c] = sum_{i=0..12} (x_i * w_{c,i}) / 13.
+        let nin = 13usize;
+        let nout = 3usize;
+        let points = 1usize << nin;
+        let mut samples = Vec::with_capacity(points * nout);
+        for p in 0..points {
+            let sum_bits = p.count_ones() as f32;
+            let r = ((sum_bits / nin as f32) * 255.0).round() as u16;
+            let g = (((p & 0b0_1010_1010_1011).count_ones() as f32 / 7.0) * 255.0).round() as u16;
+            let b = ((1.0 - sum_bits / nin as f32) * 255.0).round() as u16;
+            samples.push(r);
+            samples.push(g);
+            samples.push(b);
+        }
+        let f = PdfFunction {
+            domain: vec![(0.0, 1.0); nin],
+            range: Some(vec![(0.0, 1.0); nout]),
+            kind: FunctionKind::Sampled {
+                sizes: vec![2; nin],
+                encode: vec![(0.0, 1.0); nin],
+                decode: vec![(0.0, 1.0); nout],
+                max_sample: 255.0,
+                samples,
+            },
+        };
+        let inputs = [
+            0.4f32, 0.3, 0.3, 0.4, 0.2, 0.4, 0.2, 0.4, 0.2, 0.4, 0.4, 0.3, 0.2,
+        ];
+        let mut out = [0.0f32; 3];
+        assert_eq!(f.eval(&inputs, &mut out), 3);
+
+        let expected_r: f32 = inputs.iter().sum::<f32>() / nin as f32;
+        let expected_g: f32 = [0, 1, 3, 5, 7, 9, 11]
+            .iter()
+            .map(|&i| inputs[i])
+            .sum::<f32>()
+            / 7.0;
+        let expected_b: f32 = 1.0 - expected_r;
+        assert!(
+            (out[0] - expected_r).abs() < 0.01,
+            "r={} expected={}",
+            out[0],
+            expected_r
+        );
+        assert!(
+            (out[1] - expected_g).abs() < 0.01,
+            "g={} expected={}",
+            out[1],
+            expected_g
+        );
+        assert!(
+            (out[2] - expected_b).abs() < 0.01,
+            "b={} expected={}",
+            out[2],
+            expected_b
+        );
+    }
+
+    #[test]
+    fn ps4_nested_ifelse_relocates_jump_targets() {
+        let code = b"{ dup .2 lt { pop 0.1 0.2 0.3 } { .8 gt { 0.4 0.5 0.6 } { 0.7 0.8 0.9 } ifelse } ifelse }";
+        let ops = compile_ps4_scan(code).expect("compile nested ifelse");
+        let f = PdfFunction {
+            domain: vec![(0.0, 1.0)],
+            range: Some(vec![(0.0, 1.0); 3]),
+            kind: FunctionKind::PostScript { ops },
+        };
+        let mut out = [0.0f32; 3];
+        assert_eq!(f.eval(&[0.1], &mut out), 3);
+        assert!((out[0] - 0.1).abs() < 1e-5 && (out[2] - 0.3).abs() < 1e-5);
+        assert_eq!(f.eval(&[0.5], &mut out), 3);
+        assert!((out[0] - 0.7).abs() < 1e-5 && (out[2] - 0.9).abs() < 1e-5);
+        assert_eq!(f.eval(&[0.9], &mut out), 3);
+        assert!((out[0] - 0.4).abs() < 1e-5 && (out[2] - 0.6).abs() < 1e-5);
     }
 }

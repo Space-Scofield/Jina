@@ -675,7 +675,13 @@ impl DocumentTextIndex {
         let mut scratch = core::mem::take(&mut self.scratch);
         for i in 0..count {
             scratch.clear();
-            map_glyph(dl.glyphs.font_id[i], dl.glyphs.glyph_id[i], &mut scratch);
+            let code = dl
+                .glyphs
+                .char_codes
+                .get(i)
+                .copied()
+                .unwrap_or(dl.glyphs.glyph_id[i]);
+            map_glyph(dl.glyphs.font_id[i], code, &mut scratch);
             if scratch.is_empty() {
                 continue;
             }

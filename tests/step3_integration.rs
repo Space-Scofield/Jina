@@ -238,7 +238,7 @@ fn full_pdf_page_compile_soa_from_disk() {
 
     assert_eq!(dl.glyphs.len(), 4);
     assert_eq!(
-        &dl.glyphs.glyph_id[..],
+        &dl.glyphs.char_codes[..],
         &[
             u32::from(b'H'),
             u32::from(b'i'),
@@ -248,9 +248,9 @@ fn full_pdf_page_compile_soa_from_disk() {
     );
     assert_f32_eq(dl.glyphs.x[0], 72.0);
     assert_f32_eq(dl.glyphs.y[0], 700.0);
-    assert_f32_eq(dl.glyphs.x[1], 78.0);
-    assert_f32_eq(dl.glyphs.x[2], 84.0);
-    assert_f32_eq(dl.glyphs.x[3], 92.4);
+    assert_f32_eq(dl.glyphs.x[1], 80.664);
+    assert_f32_eq(dl.glyphs.x[2], 83.328);
+    assert_f32_eq(dl.glyphs.x[3], 93.732);
 
     assert_eq!(dl.images.len(), 1);
     assert_eq!(dl.images.dst_rects[0], [10.0, 20.0, 110.0, 70.0]);
@@ -434,7 +434,7 @@ fn form_xobject_and_compressed_objstm_page_from_disk() {
     assert_f32_eq(c1[5], 210.0);
 
     assert_eq!(
-        &dl.glyphs.glyph_id[..],
+        &dl.glyphs.char_codes[..],
         &[
             u32::from(b'Y'),
             u32::from(b'o'),
@@ -445,13 +445,13 @@ fn form_xobject_and_compressed_objstm_page_from_disk() {
     assert_f32_eq(dl.glyphs.x[0], 10.0);
     assert_f32_eq(dl.glyphs.y[0], 20.0);
     assert_f32_eq(dl.glyphs.scale[0], 16.0);
-    assert_f32_eq(dl.glyphs.x[1], 18.0);
+    assert_f32_eq(dl.glyphs.x[1], 19.6);
     assert_f32_eq(dl.glyphs.y[1], 20.0);
 
     assert_f32_eq(dl.glyphs.x[2], 100.0);
     assert_f32_eq(dl.glyphs.y[2], 200.0);
     assert_f32_eq(dl.glyphs.scale[2], 16.0);
-    assert_f32_eq(dl.glyphs.x[3], 108.0);
+    assert_f32_eq(dl.glyphs.x[3], 109.6);
     assert_f32_eq(dl.glyphs.y[3], 200.0);
 
     // Verify PageArena::reset() + compile_page_into works across 50 iterations.

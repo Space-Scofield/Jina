@@ -40,6 +40,10 @@ const TILE_CACHE_SLOTS: usize = 48;
 const PREFETCH_QUEUE_CAP: usize = 32;
 const ATLAS_DIM: u16 = 512;
 const MAX_PAGE_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SINGLE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_HUGE_RAW_DECODE_BYTES: usize = 200 * 1024 * 1024;
+const MAX_SMASK_OUTPUT_BYTES: usize = MAX_PAGE_IMAGE_BYTES / 2;
+const MAX_DL_IMAGE_DEPTH: usize = 64;
 const HUD_HEIGHT: usize = 24;
 const HUD_BORDER_NORMAL: u32 = 0xFF4C_4C4C;
 const HUD_BORDER_ACTIVE: u32 = 0xFFE0_9038;
@@ -56,20 +60,276 @@ struct OwnedImage {
     pixels: Vec<u32>,
 }
 
-fn decode_page_images(
+fn compute_downsample_step(w: u32, h: u32, max_rgba_bytes: usize) -> u32 {
+    let max_px = (max_rgba_bytes / 4).max(1);
+    let mut step: u32 = 1;
+    loop {
+        let dw = w.div_ceil(step) as usize;
+        let dh = h.div_ceil(step) as usize;
+        if let Some(px) = dw.checked_mul(dh)
+            && px <= max_px
+        {
+            return step;
+        }
+        step = step.saturating_add(1);
+        if step >= w.max(h).max(1) {
+            return step;
+        }
+    }
+}
+
+fn parse_color_transform_from_dict(
     doc: &PdfDoc<'_>,
-    images: &ImageBlitSoA,
+    obj: PdfObj<'_>,
+    backing: &[u8],
+    arena: &PageArena,
+) -> Option<u8> {
+    let dict = obj.as_dict()?;
+    let ct_raw = PdfObj::dict_get_raw(dict, backing, b"ColorTransform")?;
+    let ct_res = doc.resolve_obj(ct_raw, backing, arena).ok()?;
+    let v = ct_res.obj.as_int()?;
+    match v {
+        0 => Some(0),
+        1 => Some(1),
+        _ => None,
+    }
+}
+
+fn parse_dct_color_transform(
+    doc: &PdfDoc<'_>,
+    stm: crate::pdf::object::PdfStream<'_>,
+    backing: &[u8],
+    arena: &PageArena,
+    filter_idx: usize,
+) -> Option<u8> {
+    let dp_raw = PdfObj::dict_get_raw(stm.dict, backing, b"DecodeParms")?;
+    let dp_res = doc.resolve_obj(dp_raw, backing, arena).ok()?;
+    match dp_res.obj {
+        PdfObj::Dict(_) => parse_color_transform_from_dict(doc, dp_res.obj, dp_res.backing, arena),
+        PdfObj::Array(arr) => {
+            let elem = arr
+                .get(filter_idx)
+                .copied()
+                .or_else(|| arr.last().copied())?;
+            let er = doc.resolve_obj(elem, dp_res.backing, arena).ok()?;
+            parse_color_transform_from_dict(doc, er.obj, er.backing, arena)
+        }
+        _ => None,
+    }
+}
+
+fn parse_color_key_mask(
+    doc: &PdfDoc<'_>,
+    stm: crate::pdf::object::PdfStream<'_>,
+    backing: &[u8],
+    arena: &PageArena,
+) -> Option<Vec<(u32, u32)>> {
+    let mask_raw = PdfObj::dict_get_raw(stm.dict, backing, b"Mask")?;
+    let mask_res = doc.resolve_obj(mask_raw, backing, arena).ok()?;
+    let arr = mask_res.obj.as_array()?;
+    if arr.len() < 2 || arr.len() % 2 != 0 || arr.len() > 32 {
+        return None;
+    }
+    let mut ranges = Vec::with_capacity(arr.len() / 2);
+    let (pairs, _) = arr.as_chunks::<2>();
+    for pair in pairs {
+        let lo = doc
+            .resolve_obj(pair[0], mask_res.backing, arena)
+            .ok()?
+            .obj
+            .as_int()?;
+        let hi = doc
+            .resolve_obj(pair[1], mask_res.backing, arena)
+            .ok()?
+            .obj
+            .as_int()?;
+        if lo < 0 || hi < 0 {
+            // Range cannot match unsigned samples if hi < 0.
+            let lo_u = lo.max(0) as u32;
+            let hi_u = if hi < 0 { 0 } else { hi as u32 };
+            ranges.push((lo_u.max(1), hi_u));
+        } else {
+            ranges.push((u32::try_from(lo).ok()?, u32::try_from(hi).ok()?));
+        }
+    }
+    Some(ranges)
+}
+
+fn parse_decode_array(
+    doc: &PdfDoc<'_>,
+    stm: crate::pdf::object::PdfStream<'_>,
+    backing: &[u8],
+    arena: &PageArena,
+) -> Option<Vec<(f32, f32)>> {
+    let dec_raw = PdfObj::dict_get_raw(stm.dict, backing, b"Decode")?;
+    let dec_res = doc.resolve_obj(dec_raw, backing, arena).ok()?;
+    let arr = dec_res.obj.as_array()?;
+    if arr.len() < 2 || arr.len() % 2 != 0 || arr.len() > 32 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(arr.len() / 2);
+    let (pairs, _) = arr.as_chunks::<2>();
+    for pair in pairs {
+        let d0 = doc
+            .resolve_obj(pair[0], dec_res.backing, arena)
+            .ok()?
+            .obj
+            .as_f64()? as f32;
+        let d1 = doc
+            .resolve_obj(pair[1], dec_res.backing, arena)
+            .ok()?
+            .obj
+            .as_f64()? as f32;
+        if !d0.is_finite() || !d1.is_finite() {
+            return None;
+        }
+        out.push((d0, d1));
+    }
+    Some(out)
+}
+
+fn parse_matte_array(
+    doc: &PdfDoc<'_>,
+    stm: crate::pdf::object::PdfStream<'_>,
+    backing: &[u8],
+    arena: &PageArena,
+) -> Option<Vec<f32>> {
+    let raw = PdfObj::dict_get_raw(stm.dict, backing, b"Matte")?;
+    let res = doc.resolve_obj(raw, backing, arena).ok()?;
+    let arr = res.obj.as_array()?;
+    if arr.is_empty() || arr.len() > 16 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for &elem in arr {
+        let v = doc
+            .resolve_obj(elem, res.backing, arena)
+            .ok()?
+            .obj
+            .as_f64()? as f32;
+        if !v.is_finite() {
+            return None;
+        }
+        out.push(v);
+    }
+    Some(out)
+}
+
+#[inline]
+fn matches_color_key(samples: &[u32], mask: &[(u32, u32)]) -> bool {
+    !mask.is_empty()
+        && samples.len() >= mask.len()
+        && mask
+            .iter()
+            .zip(samples.iter())
+            .all(|(&(lo, hi), &v)| v >= lo && v <= hi)
+}
+
+fn apply_color_key_mask_to_rgba(pixels: &mut [u32], mask: &[(u32, u32)]) {
+    if mask.len() == 3 {
+        let (r0, r1) = mask[0];
+        let (g0, g1) = mask[1];
+        let (b0, b1) = mask[2];
+        for px in pixels.iter_mut() {
+            let [r, g, b, _a] = px.to_le_bytes();
+            let ru = u32::from(r);
+            let gu = u32::from(g);
+            let bu = u32::from(b);
+            if ru >= r0 && ru <= r1 && gu >= g0 && gu <= g1 && bu >= b0 && bu <= b1 {
+                *px = rgba8(r, g, b, 0);
+            }
+        }
+    } else if mask.len() == 1 {
+        let (v0, v1) = mask[0];
+        for px in pixels.iter_mut() {
+            let [r, g, b, _a] = px.to_le_bytes();
+            let vu = u32::from(r);
+            if vu >= v0 && vu <= v1 {
+                *px = rgba8(r, g, b, 0);
+            }
+        }
+    }
+}
+
+fn default_decode_pair_for_cs(
+    cs: &crate::display_list::ResolvedCs,
+    comp_idx: usize,
+    max_sample: f32,
+) -> (f32, f32) {
+    match cs {
+        crate::display_list::ResolvedCs::Indexed { .. } => (0.0, max_sample),
+        crate::display_list::ResolvedCs::Lab { range, .. } => match comp_idx {
+            0 => (0.0, 100.0),
+            1 => (range[0], range[1]),
+            2 => (range[2], range[3]),
+            _ => (0.0, 1.0),
+        },
+        _ => (0.0, 1.0),
+    }
+}
+
+struct RawImageContext<'a> {
+    raw: Vec<u8>,
+    src_w: u32,
+    src_h: u32,
+    bpc: u8,
+    #[allow(dead_code)]
+    step: u32,
+    cs: crate::display_list::ResolvedCs,
+    decode_arr: Option<Vec<(f32, f32)>>,
+    color_key_mask: Option<&'a [(u32, u32)]>,
+}
+
+fn decode_dl_images(
+    doc: &PdfDoc<'_>,
+    dl: &DisplayList,
     arena: &PageArena,
     out: &mut Vec<OwnedImage>,
 ) {
     out.clear();
+    let mut total_bytes = 0usize;
+    decode_dl_images_rec(doc, dl, arena, out, &mut total_bytes, 0);
+}
+
+fn decode_dl_images_rec(
+    doc: &PdfDoc<'_>,
+    dl: &DisplayList,
+    arena: &PageArena,
+    out: &mut Vec<OwnedImage>,
+    total_bytes: &mut usize,
+    depth: usize,
+) {
+    if depth >= MAX_DL_IMAGE_DEPTH {
+        return;
+    }
+    decode_image_soa_into(doc, &dl.images, arena, out, total_bytes);
+    for pat in &dl.patterns {
+        if let crate::display_list::CompiledPattern::Tiling { cell_dl, .. } = pat {
+            decode_dl_images_rec(doc, cell_dl, arena, out, total_bytes, depth + 1);
+        }
+    }
+    for smask in &dl.soft_masks {
+        decode_dl_images_rec(doc, &smask.group_dl, arena, out, total_bytes, depth + 1);
+    }
+}
+
+fn decode_image_soa_into(
+    doc: &PdfDoc<'_>,
+    images: &ImageBlitSoA,
+    arena: &PageArena,
+    out: &mut Vec<OwnedImage>,
+    total_bytes: &mut usize,
+) {
     if images.is_empty() {
         return;
     }
 
-    let mut total_bytes = 0usize;
     for (idx, &src_ref) in images.src_refs.iter().enumerate() {
-        if src_ref.obj_num == 0 || src_ref.width == 0 || src_ref.height == 0 {
+        if src_ref.obj_num == 0
+            || (src_ref.obj_num & crate::display_list::INLINE_IMAGE_OBJ_FLAG) != 0
+            || src_ref.width == 0
+            || src_ref.height == 0
+        {
             continue;
         }
         if out.iter().any(|im| im.obj_num == src_ref.obj_num) {
@@ -85,10 +345,34 @@ fn decode_page_images(
         let Some(stm) = res.obj.as_stream() else {
             continue;
         };
-        let max_pixels_left = (MAX_PAGE_IMAGE_BYTES.saturating_sub(total_bytes)) / 4;
+        let max_pixels_left = (MAX_PAGE_IMAGE_BYTES.saturating_sub(*total_bytes)) / 4;
         if max_pixels_left == 0 {
             break;
         }
+
+        let smask_info = PdfObj::dict_get_raw(stm.dict, res.backing, b"SMask")
+            .and_then(|sm_raw| doc.resolve_obj(sm_raw, res.backing, arena).ok())
+            .and_then(|sm_res| {
+                let sm_stm = sm_res.obj.as_stream()?;
+                Some((sm_stm, sm_res.backing))
+            });
+        let smask_matte = smask_info
+            .and_then(|(sm_stm, sm_backing)| parse_matte_array(doc, sm_stm, sm_backing, arena));
+        // Per ISO 32000-1 §8.9.6.4 / §11.6.5.3, when `/SMask` is present on an Image XObject,
+        // ignore `/Mask` (color-key masking).
+        let color_key_mask = if is_mask || smask_info.is_some() {
+            None
+        } else {
+            parse_color_key_mask(doc, stm, res.backing, arena)
+        };
+        let decode_arr = parse_decode_array(doc, stm, res.backing, arena);
+        let resolved_cs = if is_mask {
+            None
+        } else {
+            PdfObj::dict_get_raw(stm.dict, res.backing, b"ColorSpace").and_then(|cs_raw| {
+                crate::pdf::content::parse_pdf_colorspace(doc, cs_raw, res.backing, arena, 0)
+            })
+        };
 
         // Fast path for `/DCTDecode` (single filter or outer ASCII/Flate -> DCTDecode).
         let mut pixels_opt = match try_decode_dct_image(
@@ -98,62 +382,97 @@ fn decode_page_images(
             arena,
             max_pixels_left,
             decode_invert,
+            resolved_cs.as_ref(),
+            decode_arr.as_deref(),
+            color_key_mask.as_deref(),
         ) {
             Some(Ok((w, h, pixels))) => Some((w, h, pixels)),
             _ => None,
         };
+
+        let mut raw_ctx: Option<RawImageContext<'_>> = None;
 
         if pixels_opt.is_none() {
             let Some(px_count) = (src_ref.width as usize).checked_mul(src_ref.height as usize)
             else {
                 continue;
             };
-            if px_count > max_pixels_left {
+            let target_rgba_bytes = max_pixels_left
+                .saturating_mul(4)
+                .min(MAX_SINGLE_IMAGE_BYTES);
+            let step = compute_downsample_step(src_ref.width, src_ref.height, target_rgba_bytes);
+            let dw = src_ref.width.div_ceil(step);
+            let dh = src_ref.height.div_ceil(step);
+            let Some(out_px) = (dw as usize).checked_mul(dh as usize) else {
+                continue;
+            };
+            if out_px > max_pixels_left {
                 continue;
             }
-            let max_raw = px_count.saturating_mul(4);
+
+            let ncomp = if is_mask {
+                1usize
+            } else if let Some(ref cs) = resolved_cs {
+                cs.components()
+            } else {
+                match src_ref.color_space {
+                    ImageColorSpace::DeviceGray | ImageColorSpace::Indexed => 1,
+                    ImageColorSpace::DeviceRgb => 3,
+                    ImageColorSpace::DeviceCmyk => 4,
+                    ImageColorSpace::Unknown => 4,
+                }
+            };
+            let row_bits = (src_ref.width as usize)
+                .checked_mul(ncomp)
+                .and_then(|v| v.checked_mul(usize::from(src_ref.bits_per_component)));
+            let row_bytes = row_bits.map(|b| b.div_ceil(8));
+            let Some(needed_raw) = row_bytes.and_then(|rb| rb.checked_mul(src_ref.height as usize))
+            else {
+                continue;
+            };
+            if needed_raw > MAX_HUGE_RAW_DECODE_BYTES {
+                continue;
+            }
+            let max_raw = if step > 1 {
+                needed_raw
+            } else {
+                needed_raw
+                    .max(px_count.saturating_mul(4))
+                    .min(MAX_HUGE_RAW_DECODE_BYTES)
+            };
             let Ok(raw) = doc.decode_stream(stm, res.backing, arena, max_raw) else {
                 continue;
             };
 
-            let indexed_cs = if src_ref.color_space == ImageColorSpace::Indexed {
-                PdfObj::dict_get_raw(stm.dict, res.backing, b"ColorSpace").and_then(|cs_raw| {
-                    crate::pdf::content::parse_pdf_colorspace(doc, cs_raw, res.backing, arena, 0)
-                })
-            } else {
-                None
-            };
-
-            let decode_range = PdfObj::dict_get_raw(stm.dict, res.backing, b"Decode")
-                .and_then(|dr| doc.resolve_obj(dr, res.backing, arena).ok())
-                .and_then(|r| {
-                    let arr = r.obj.as_array()?;
-                    if arr.len() < 2 {
-                        return None;
-                    }
-                    let d0 = doc
-                        .resolve_obj(arr[0], r.backing, arena)
-                        .ok()?
-                        .obj
-                        .as_f64()? as f32;
-                    let d1 = doc
-                        .resolve_obj(arr[1], r.backing, arena)
-                        .ok()?
-                        .obj
-                        .as_f64()? as f32;
-                    Some((d0, d1))
-                });
-
-            let maybe_pixels = if let Some(cs) = indexed_cs {
-                convert_indexed_image_to_rgba(
-                    &raw,
-                    src_ref.width,
-                    src_ref.height,
-                    src_ref.bits_per_component,
-                    &cs,
-                    decode_range,
+            let is_simple_device = matches!(
+                src_ref.color_space,
+                ImageColorSpace::DeviceGray
+                    | ImageColorSpace::DeviceRgb
+                    | ImageColorSpace::DeviceCmyk
+                    | ImageColorSpace::Unknown
+            ) && !matches!(
+                resolved_cs,
+                Some(
+                    crate::display_list::ResolvedCs::Indexed { .. }
+                        | crate::display_list::ResolvedCs::Separation { .. }
+                        | crate::display_list::ResolvedCs::DeviceN { .. }
+                        | crate::display_list::ResolvedCs::Lab { .. }
                 )
-            } else {
+            );
+            let is_default_or_invert_decode = decode_arr.as_ref().is_none_or(|arr| {
+                let all_default = arr.iter().all(|&(a, b)| a == 0.0 && b == 1.0);
+                let all_invert = arr.iter().all(|&(a, b)| a == 1.0 && b == 0.0);
+                all_default || all_invert
+            });
+
+            let maybe_pixels = if is_mask
+                || (step == 1
+                    && color_key_mask.is_none()
+                    && is_simple_device
+                    && is_default_or_invert_decode
+                    && matches!(src_ref.bits_per_component, 1 | 8 | 16)
+                    && (src_ref.bits_per_component != 1 || resolved_cs.is_none()))
+            {
                 convert_raw_image_to_rgba(
                     &raw,
                     src_ref.width,
@@ -164,33 +483,97 @@ fn decode_page_images(
                     mask_color,
                     decode_invert,
                 )
+            } else {
+                let fallback_cs = resolved_cs.clone().or_else(|| match src_ref.color_space {
+                    ImageColorSpace::DeviceGray => Some(crate::display_list::ResolvedCs::Gray),
+                    ImageColorSpace::DeviceRgb => Some(crate::display_list::ResolvedCs::Rgb),
+                    ImageColorSpace::DeviceCmyk => Some(crate::display_list::ResolvedCs::Cmyk),
+                    ImageColorSpace::Unknown => {
+                        let bpc = usize::from(src_ref.bits_per_component);
+                        let row1 = (src_ref.width as usize).saturating_mul(bpc).div_ceil(8);
+                        let row3 = (src_ref.width as usize)
+                            .saturating_mul(3)
+                            .saturating_mul(bpc)
+                            .div_ceil(8);
+                        let row4 = (src_ref.width as usize)
+                            .saturating_mul(4)
+                            .saturating_mul(bpc)
+                            .div_ceil(8);
+                        let h = src_ref.height as usize;
+                        if raw.len() == row1.saturating_mul(h) {
+                            Some(crate::display_list::ResolvedCs::Gray)
+                        } else if raw.len() == row3.saturating_mul(h) {
+                            Some(crate::display_list::ResolvedCs::Rgb)
+                        } else if raw.len() == row4.saturating_mul(h) {
+                            Some(crate::display_list::ResolvedCs::Cmyk)
+                        } else {
+                            None
+                        }
+                    }
+                    ImageColorSpace::Indexed => None,
+                });
+                if let Some(cs) = fallback_cs {
+                    let res_px = convert_cs_image_to_rgba(
+                        &raw,
+                        src_ref.width,
+                        src_ref.height,
+                        src_ref.bits_per_component,
+                        step,
+                        &cs,
+                        decode_arr.as_deref(),
+                        color_key_mask.as_deref(),
+                    );
+                    if res_px.is_some()
+                        && let Some(ref matte) = smask_matte
+                        && matte.len() == cs.components()
+                    {
+                        raw_ctx = Some(RawImageContext {
+                            raw,
+                            src_w: src_ref.width,
+                            src_h: src_ref.height,
+                            bpc: src_ref.bits_per_component,
+                            step,
+                            cs,
+                            decode_arr,
+                            color_key_mask: color_key_mask.as_deref(),
+                        });
+                    } else {
+                        drop(raw);
+                    }
+                    res_px
+                } else {
+                    drop(raw);
+                    None
+                }
             };
-            pixels_opt = maybe_pixels.map(|p| (src_ref.width, src_ref.height, p));
+            pixels_opt = maybe_pixels.map(|p| (dw, dh, p));
         }
 
-        let Some((img_w, img_h, mut pixels)) = pixels_opt else {
+        let Some((mut img_w, mut img_h, mut pixels)) = pixels_opt else {
             continue;
         };
 
         // Apply optional `/SMask` soft-mask alpha image if present.
-        if let Some(sm_raw) = PdfObj::dict_get_raw(stm.dict, res.backing, b"SMask")
-            && let Ok(sm_res) = doc.resolve_obj(sm_raw, res.backing, arena)
-            && let Some(sm_stm) = sm_res.obj.as_stream()
-        {
+        if let Some((sm_stm, sm_backing)) = smask_info {
+            let max_smask_out =
+                MAX_SMASK_OUTPUT_BYTES.min(MAX_PAGE_IMAGE_BYTES.saturating_sub(*total_bytes));
             apply_image_smask(
                 doc,
                 sm_stm,
-                sm_res.backing,
+                sm_backing,
                 arena,
-                img_w,
-                img_h,
+                &mut img_w,
+                &mut img_h,
                 &mut pixels,
+                smask_matte.as_deref(),
+                raw_ctx.as_ref(),
+                max_smask_out,
             );
         }
 
         let bytes = pixels.len().saturating_mul(4);
         if total_bytes.saturating_add(bytes) <= MAX_PAGE_IMAGE_BYTES {
-            total_bytes += bytes;
+            *total_bytes += bytes;
             out.push(OwnedImage {
                 obj_num: src_ref.obj_num,
                 width: img_w,
@@ -208,58 +591,232 @@ fn unpack_sample_at(raw: &[u8], row_bytes: usize, y: usize, x: usize, bpc: u8) -
         2 => Some(u32::from((*row.get(x >> 2)? >> (6 - (x & 3) * 2)) & 3)),
         4 => Some(u32::from((*row.get(x >> 1)? >> (4 - (x & 1) * 4)) & 15)),
         8 => Some(u32::from(*row.get(x)?)),
+        16 => {
+            let off = x.checked_mul(2)?;
+            let hi = *row.get(off)?;
+            let lo = *row.get(off + 1)?;
+            Some(u32::from(u16::from_be_bytes([hi, lo])))
+        }
         _ => None,
     }
 }
 
-fn convert_indexed_image_to_rgba(
+#[allow(clippy::too_many_arguments)]
+fn convert_cs_image_to_rgba(
     raw: &[u8],
     width: u32,
     height: u32,
     bpc: u8,
+    #[allow(dead_code)] step: u32,
     cs: &crate::display_list::ResolvedCs,
-    decode_range: Option<(f32, f32)>,
+    decode_arr: Option<&[(f32, f32)]>,
+    color_key_mask: Option<&[(u32, u32)]>,
 ) -> Option<Vec<u32>> {
-    if !matches!(bpc, 1 | 2 | 4 | 8) {
+    if !matches!(bpc, 1 | 2 | 4 | 8 | 16) || width == 0 || height == 0 {
+        return None;
+    }
+    let ncomp = cs.components();
+    if ncomp == 0 || ncomp > 16 {
         return None;
     }
     let w = width as usize;
     let h = height as usize;
-    let px_count = w.checked_mul(h)?;
-    let row_bytes = w.checked_mul(usize::from(bpc))?.div_ceil(8);
+    let step_u = step.max(1) as usize;
+    let dw = width.div_ceil(step.max(1)) as usize;
+    let dh = height.div_ceil(step.max(1)) as usize;
+    let out_px = dw.checked_mul(dh)?;
+    let row_bytes = w
+        .checked_mul(ncomp)?
+        .checked_mul(usize::from(bpc))?
+        .div_ceil(8);
     if raw.len() < row_bytes.checked_mul(h)? {
         return None;
     }
     let max_sample = ((1u32 << bpc) - 1) as f32;
-    let (d0, d1) = decode_range.unwrap_or((0.0, max_sample));
     let inv_max = if max_sample > 0.0 {
         1.0 / max_sample
     } else {
         0.0
     };
-    let mut out = vec![0u32; px_count];
-    for y in 0..h {
-        let dst_row = &mut out[y * w..(y + 1) * w];
-        for (x, dst) in dst_row.iter_mut().enumerate() {
-            let s = unpack_sample_at(raw, row_bytes, y, x, bpc)? as f32;
-            let mapped = d0 + (d1 - d0) * s * inv_max;
-            *dst = match cs.eval_to_rgb(&[mapped]) {
-                Some([r, g, b]) => rgba8(r, g, b, 255),
-                None => 0,
-            };
+    let mut dec_pairs = [(0.0f32, 1.0f32); 16];
+    for (k, pair) in dec_pairs.iter_mut().enumerate().take(ncomp) {
+        *pair = decode_arr
+            .and_then(|arr| arr.get(k).copied())
+            .unwrap_or_else(|| default_decode_pair_for_cs(cs, k, max_sample));
+    }
+
+    let mut out = vec![0u32; out_px];
+    let mut raw_samples = [0u32; 16];
+    let mut mapped = [0.0f32; 16];
+    if step_u == 1 {
+        for dy in 0..dh {
+            let dst_row = &mut out[dy * dw..(dy + 1) * dw];
+            for (dx, dst) in dst_row.iter_mut().enumerate() {
+                let base_idx = dx * ncomp;
+                for k in 0..ncomp {
+                    let s = unpack_sample_at(raw, row_bytes, dy, base_idx + k, bpc)?;
+                    raw_samples[k] = s;
+                    let (d0, d1) = dec_pairs[k];
+                    mapped[k] = d0 + (d1 - d0) * (s as f32) * inv_max;
+                }
+                let masked = color_key_mask
+                    .is_some_and(|mask| matches_color_key(&raw_samples[..ncomp], mask));
+                let alpha = if masked { 0 } else { 255 };
+                *dst = match cs.eval_to_rgb(&mapped[..ncomp]) {
+                    Some([r, g, b]) => rgba8(r, g, b, alpha),
+                    None => 0,
+                };
+            }
+        }
+    } else {
+        for dy in 0..dh {
+            let sy0 = dy * step_u;
+            let sy1 = (sy0 + step_u).min(h);
+            let dst_row = &mut out[dy * dw..(dy + 1) * dw];
+            for (dx, dst) in dst_row.iter_mut().enumerate() {
+                let sx0 = dx * step_u;
+                let sx1 = (sx0 + step_u).min(w);
+                let mut r_sum = 0u64;
+                let mut g_sum = 0u64;
+                let mut b_sum = 0u64;
+                let mut a_sum = 0u64;
+                let mut count = 0u64;
+                for sy in sy0..sy1 {
+                    for sx in sx0..sx1 {
+                        let base_idx = sx * ncomp;
+                        for k in 0..ncomp {
+                            let s = unpack_sample_at(raw, row_bytes, sy, base_idx + k, bpc)?;
+                            raw_samples[k] = s;
+                            let (d0, d1) = dec_pairs[k];
+                            mapped[k] = d0 + (d1 - d0) * (s as f32) * inv_max;
+                        }
+                        let masked = color_key_mask
+                            .is_some_and(|mask| matches_color_key(&raw_samples[..ncomp], mask));
+                        if !masked && let Some([r, g, b]) = cs.eval_to_rgb(&mapped[..ncomp]) {
+                            r_sum += u64::from(r);
+                            g_sum += u64::from(g);
+                            b_sum += u64::from(b);
+                            a_sum += 255;
+                        }
+                        count += 1;
+                    }
+                }
+                if count == 0 || a_sum == 0 {
+                    *dst = 0;
+                } else {
+                    let opaque_count = a_sum / 255;
+                    let r = ((r_sum + opaque_count / 2) / opaque_count) as u8;
+                    let g = ((g_sum + opaque_count / 2) / opaque_count) as u8;
+                    let b = ((b_sum + opaque_count / 2) / opaque_count) as u8;
+                    let a = ((a_sum + count / 2) / count) as u8;
+                    *dst = rgba8(r, g, b, a);
+                }
+            }
         }
     }
     Some(out)
 }
 
+fn decode_smask_to_alpha_u8(
+    doc: &PdfDoc<'_>,
+    stm: crate::pdf::object::PdfStream<'_>,
+    backing: &[u8],
+    arena: &PageArena,
+    sw: u32,
+    sh: u32,
+    max_smask_bytes: usize,
+) -> Option<Vec<u8>> {
+    let s_px = (sw as usize).checked_mul(sh as usize)?;
+    if s_px == 0 || s_px > max_smask_bytes {
+        return None;
+    }
+    let decode_pair =
+        parse_decode_array(doc, stm, backing, arena).and_then(|arr| arr.first().copied());
+    let (d0, d1) = decode_pair.unwrap_or((0.0, 1.0));
+
+    // Try DCT/JPEG decoding first (e.g. `mascara_jpeg_fina.pdf`).
+    if let Some(Ok((jw, jh, jpixels))) =
+        try_decode_dct_image(doc, stm, backing, arena, s_px, false, None, None, None)
+        && jw == sw
+        && jh == sh
+        && jpixels.len() == s_px
+    {
+        let mut alpha = vec![0u8; s_px];
+        let inv_255 = 1.0f32 / 255.0;
+        for (dst, &px) in alpha.iter_mut().zip(jpixels.iter()) {
+            let s = px.to_le_bytes()[0];
+            let m_f = (d0 + (d1 - d0) * (f32::from(s) * inv_255)).clamp(0.0, 1.0);
+            *dst = (m_f * 255.0 + 0.5) as u8;
+        }
+        return Some(alpha);
+    }
+
+    let bpc = PdfObj::dict_get_raw(stm.dict, backing, b"BitsPerComponent")
+        .and_then(|o| doc.resolve_obj(o, backing, arena).ok())
+        .and_then(|r| r.obj.as_int())
+        .and_then(|v| u8::try_from(v).ok())
+        .unwrap_or(8);
+    if !matches!(bpc, 1 | 2 | 4 | 8 | 16) {
+        return None;
+    }
+    let row_bytes = (sw as usize).checked_mul(usize::from(bpc))?.div_ceil(8);
+    let max_bytes = row_bytes.checked_mul(sh as usize)?.min(max_smask_bytes);
+    let Ok(raw) = doc.decode_stream(stm, backing, arena, max_bytes) else {
+        return None;
+    };
+    if raw.len() < row_bytes.checked_mul(sh as usize)? {
+        return None;
+    }
+    let max_sample = ((1u32 << bpc) - 1) as f32;
+    let inv_max = if max_sample > 0.0 {
+        1.0 / max_sample
+    } else {
+        0.0
+    };
+    let mut alpha = vec![0u8; s_px];
+    for y in 0..sh as usize {
+        let row_out = &mut alpha[y * sw as usize..(y + 1) * sw as usize];
+        for (x, dst) in row_out.iter_mut().enumerate() {
+            let sample = unpack_sample_at(&raw, row_bytes, y, x, bpc)? as f32;
+            let m_f = (d0 + (d1 - d0) * sample * inv_max).clamp(0.0, 1.0);
+            *dst = (m_f * 255.0 + 0.5) as u8;
+        }
+    }
+    Some(alpha)
+}
+
+fn unmatte_rgba_pixel(r: u8, g: u8, b: u8, m: u8, matte: &[f32]) -> (u8, u8, u8) {
+    if m == 0 {
+        return (0, 0, 0);
+    }
+    if m == 255 {
+        return (r, g, b);
+    }
+    let (mr, mg, mb) = match matte.len() {
+        1 => (matte[0], matte[0], matte[0]),
+        3 => (matte[0], matte[1], matte[2]),
+        _ => return (r, g, b),
+    };
+    let a = f32::from(m) / 255.0;
+    let inv_255 = 1.0 / 255.0;
+    let ur = ((mr + (f32::from(r) * inv_255 - mr) / a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    let ug = ((mg + (f32::from(g) * inv_255 - mg) / a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    let ub = ((mb + (f32::from(b) * inv_255 - mb) / a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    (ur, ug, ub)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_image_smask(
     doc: &PdfDoc<'_>,
     stm: crate::pdf::object::PdfStream<'_>,
     backing: &[u8],
     arena: &PageArena,
-    dst_w: u32,
-    dst_h: u32,
-    pixels: &mut [u32],
+    dst_w: &mut u32,
+    dst_h: &mut u32,
+    pixels: &mut Vec<u32>,
+    matte: Option<&[f32]>,
+    raw_ctx: Option<&RawImageContext<'_>>,
+    max_output_bytes: usize,
 ) {
     let Some(sw) = PdfObj::dict_get_raw(stm.dict, backing, b"Width")
         .and_then(|o| doc.resolve_obj(o, backing, arena).ok())
@@ -275,54 +832,157 @@ fn apply_image_smask(
     else {
         return;
     };
-    if sw == 0 || sh == 0 || dst_w == 0 || dst_h == 0 {
+    if sw == 0 || sh == 0 || *dst_w == 0 || *dst_h == 0 {
         return;
     }
-    let bpc = PdfObj::dict_get_raw(stm.dict, backing, b"BitsPerComponent")
-        .and_then(|o| doc.resolve_obj(o, backing, arena).ok())
-        .and_then(|r| r.obj.as_int())
-        .and_then(|v| u8::try_from(v).ok())
-        .unwrap_or(8);
-    let Some(s_px) = (sw as usize).checked_mul(sh as usize) else {
+    let Some(smask_alpha) =
+        decode_smask_to_alpha_u8(doc, stm, backing, arena, sw, sh, MAX_PAGE_IMAGE_BYTES / 2)
+    else {
         return;
     };
-    let max_bytes = (s_px.saturating_mul(2)).min(MAX_PAGE_IMAGE_BYTES);
-    let Ok(raw) = doc.decode_stream(stm, backing, arena, max_bytes) else {
-        return;
-    };
-    if !matches!(bpc, 1 | 2 | 4 | 8) {
-        return;
+
+    // Upsample base image when SMask has higher resolution (e.g. `mascara_jpeg_fina.pdf`).
+    let mut out_w = *dst_w;
+    let mut out_h = *dst_h;
+    if sw > out_w || sh > out_h {
+        let mut target_w = out_w.max(sw);
+        let mut target_h = out_h.max(sh);
+        let max_px = (max_output_bytes / 4).max(1);
+        if (target_w as usize).saturating_mul(target_h as usize) > max_px {
+            let scale = (max_px as f64 / ((target_w as f64) * (target_h as f64)))
+                .sqrt()
+                .min(1.0);
+            target_w = ((target_w as f64 * scale).floor() as u32).max(1);
+            target_h = ((target_h as f64 * scale).floor() as u32).max(1);
+        }
+        let ow = target_w as usize;
+        let oh = target_h as usize;
+        let old_w = *dst_w as usize;
+        let old_h = *dst_h as usize;
+        if let Some(new_len) = ow.checked_mul(oh) {
+            let mut resized = vec![0u32; new_len];
+            for y in 0..oh {
+                let sy = (y * old_h) / oh;
+                for x in 0..ow {
+                    let sx = (x * old_w) / ow;
+                    resized[y * ow + x] = pixels[sy * old_w + sx];
+                }
+            }
+            *pixels = resized;
+            *dst_w = target_w;
+            *dst_h = target_h;
+            out_w = target_w;
+            out_h = target_h;
+        }
     }
-    let row_bytes = (sw as usize).saturating_mul(usize::from(bpc)).div_ceil(8);
-    if raw.len() < row_bytes.saturating_mul(sh as usize) {
-        return;
-    }
-    let scale_shift = match bpc {
-        1 => 255u32,
-        2 => 85u32,
-        4 => 17u32,
-        _ => 1u32,
-    };
-    let dw = dst_w as usize;
-    let dh = dst_h as usize;
-    for y in 0..dh {
-        let sy = (y * sh as usize) / dh;
-        for x in 0..dw {
-            let sx = (x * sw as usize) / dw;
-            let Some(sample) = unpack_sample_at(&raw, row_bytes, sy, sx, bpc) else {
-                continue;
+
+    let dw = out_w as usize;
+    let dh = out_h as usize;
+    let sw_u = sw as usize;
+    let sh_u = sh as usize;
+
+    // Preferred path (ISO 32000-1 §11.6.5.3): un-matte in original color space before CS eval.
+    if let (Some(matte), Some(ctx)) = (matte, raw_ctx)
+        && matte.len() == ctx.cs.components()
+        && matches!(ctx.bpc, 1 | 2 | 4 | 8 | 16)
+    {
+        let ncomp = ctx.cs.components();
+        let src_w = ctx.src_w as usize;
+        let src_h = ctx.src_h as usize;
+        let row_bytes = src_w
+            .saturating_mul(ncomp)
+            .saturating_mul(usize::from(ctx.bpc))
+            .div_ceil(8);
+        if ncomp <= 16 && ctx.raw.len() >= row_bytes.saturating_mul(src_h) {
+            let max_sample = ((1u32 << ctx.bpc) - 1) as f32;
+            let inv_max = if max_sample > 0.0 {
+                1.0 / max_sample
+            } else {
+                0.0
             };
-            let m = (sample * scale_shift).min(255);
+            let mut dec_pairs = [(0.0f32, 1.0f32); 16];
+            for (k, pair) in dec_pairs.iter_mut().enumerate().take(ncomp) {
+                *pair = ctx
+                    .decode_arr
+                    .as_deref()
+                    .and_then(|arr| arr.get(k).copied())
+                    .unwrap_or_else(|| default_decode_pair_for_cs(&ctx.cs, k, max_sample));
+            }
+            let mut raw_samples = [0u32; 16];
+            let mut unmatted = [0.0f32; 16];
+            for y in 0..dh {
+                let sy_mask = (y * sh_u) / dh;
+                let sy_img = ((y * src_h) / dh).min(src_h - 1);
+                for x in 0..dw {
+                    let sx_mask = (x * sw_u) / dw;
+                    let sx_img = ((x * src_w) / dw).min(src_w - 1);
+                    let m = smask_alpha[sy_mask * sw_u + sx_mask];
+                    let idx = y * dw + x;
+                    let base_a = pixels[idx].to_le_bytes()[3];
+                    if m == 0 || base_a == 0 {
+                        pixels[idx] = 0;
+                        continue;
+                    }
+                    let a = f32::from(m) / 255.0;
+                    let base_idx = sx_img * ncomp;
+                    let mut ok = true;
+                    for k in 0..ncomp {
+                        let Some(s) =
+                            unpack_sample_at(&ctx.raw, row_bytes, sy_img, base_idx + k, ctx.bpc)
+                        else {
+                            ok = false;
+                            break;
+                        };
+                        raw_samples[k] = s;
+                        let (d0, d1) = dec_pairs[k];
+                        let c_prime = d0 + (d1 - d0) * (s as f32) * inv_max;
+                        let d_lo = d0.min(d1);
+                        let d_hi = d0.max(d1);
+                        unmatted[k] = (matte[k] + (c_prime - matte[k]) / a).clamp(d_lo, d_hi);
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    if ctx
+                        .color_key_mask
+                        .is_some_and(|mask| matches_color_key(&raw_samples[..ncomp], mask))
+                    {
+                        pixels[idx] = 0;
+                        continue;
+                    }
+                    let na = ((((u32::from(base_a) * u32::from(m)) + 128) * 257) >> 16) as u8;
+                    pixels[idx] = match ctx.cs.eval_to_rgb(&unmatted[..ncomp]) {
+                        Some([r, g, b]) => rgba8(r, g, b, na),
+                        None => 0,
+                    };
+                }
+            }
+            return;
+        }
+    }
+
+    // Standard SMask multiply (+ optional RGB un-matting fallback).
+    for y in 0..dh {
+        let sy = (y * sh_u) / dh;
+        for x in 0..dw {
+            let sx = (x * sw_u) / dw;
+            let m = smask_alpha[sy * sw_u + sx];
             let idx = y * dw + x;
             let [r, g, b, a] = pixels[idx].to_le_bytes();
-            let na = ((((u32::from(a) * m) + 128) * 257) >> 16) as u8;
-            pixels[idx] = rgba8(r, g, b, na);
+            let (nr, ng, nb) = if let Some(matte) = matte {
+                unmatte_rgba_pixel(r, g, b, m, matte)
+            } else {
+                (r, g, b)
+            };
+            let na = ((((u32::from(a) * u32::from(m)) + 128) * 257) >> 16) as u8;
+            pixels[idx] = rgba8(nr, ng, nb, na);
         }
     }
 }
 
 type DecodedRgbaImage = (u32, u32, Vec<u32>);
 
+#[allow(clippy::too_many_arguments)]
 fn try_decode_dct_image(
     doc: &PdfDoc<'_>,
     stm: crate::pdf::object::PdfStream<'_>,
@@ -330,66 +990,157 @@ fn try_decode_dct_image(
     arena: &PageArena,
     max_pixels: usize,
     decode_invert: bool,
+    resolved_cs: Option<&crate::display_list::ResolvedCs>,
+    decode_arr: Option<&[(f32, f32)]>,
+    color_key_mask: Option<&[(u32, u32)]>,
 ) -> Option<Result<DecodedRgbaImage, PdfError>> {
     let filter_raw = PdfObj::dict_get_raw(stm.dict, backing, b"Filter")?;
     let filter_res = doc.resolve_obj(filter_raw, backing, arena).ok()?;
-    match filter_res.obj {
+    let (ct, jpeg_bytes): (Option<u8>, std::borrow::Cow<'_, [u8]>) = match filter_res.obj {
         PdfObj::Name(sp) => {
             let name = sp.as_bytes(filter_res.backing)?;
-            if name == b"DCTDecode" || name == b"DCT" {
-                let raw = stm.data.as_bytes(backing)?;
-                Some(jpeg::decode_jpeg_to_rgba_with_decode(
-                    raw,
-                    max_pixels,
-                    decode_invert,
-                ))
-            } else {
-                None
+            if name != b"DCTDecode" && name != b"DCT" {
+                return None;
             }
+            let raw = doc.raw_stream_bytes(stm, backing).ok()?;
+            let ct = parse_dct_color_transform(doc, stm, backing, arena, 0);
+            (ct, raw)
         }
         PdfObj::Array(arr) if !arr.is_empty() => {
+            let last_idx = arr.len() - 1;
             let last_res = doc
-                .resolve_obj(arr[arr.len() - 1], filter_res.backing, arena)
+                .resolve_obj(arr[last_idx], filter_res.backing, arena)
                 .ok()?;
             let last_name = last_res.obj.as_name(last_res.backing)?;
             if last_name != b"DCTDecode" && last_name != b"DCT" {
                 return None;
             }
-            let raw = stm.data.as_bytes(backing)?;
+            let ct = parse_dct_color_transform(doc, stm, backing, arena, last_idx);
+            let raw = doc.raw_stream_bytes(stm, backing).ok()?;
             if arr.len() == 1 {
-                return Some(jpeg::decode_jpeg_to_rgba_with_decode(
-                    raw,
-                    max_pixels,
-                    decode_invert,
-                ));
-            }
-            let mut chain = Vec::with_capacity(arr.len() - 1);
-            for &elem in &arr[..arr.len() - 1] {
-                let er = doc.resolve_obj(elem, filter_res.backing, arena).ok()?;
-                let name = er.obj.as_name(er.backing)?;
-                let filter = match name {
-                    b"FlateDecode" | b"Fl" => StreamFilter::FlateDecode,
-                    b"LZWDecode" | b"LZW" => StreamFilter::LzwDecode,
-                    b"ASCIIHexDecode" | b"AHx" => StreamFilter::AsciiHexDecode,
-                    b"ASCII85Decode" | b"A85" => StreamFilter::Ascii85Decode,
-                    b"RunLengthDecode" | b"RL" => StreamFilter::RunLengthDecode,
-                    _ => return None,
+                (ct, raw)
+            } else {
+                let mut chain = Vec::with_capacity(last_idx);
+                for &elem in &arr[..last_idx] {
+                    let er = doc.resolve_obj(elem, filter_res.backing, arena).ok()?;
+                    let name = er.obj.as_name(er.backing)?;
+                    let filter = match name {
+                        b"FlateDecode" | b"Fl" => StreamFilter::FlateDecode,
+                        b"LZWDecode" | b"LZW" => StreamFilter::LzwDecode,
+                        b"ASCIIHexDecode" | b"AHx" => StreamFilter::AsciiHexDecode,
+                        b"ASCII85Decode" | b"A85" => StreamFilter::Ascii85Decode,
+                        b"RunLengthDecode" | b"RL" => StreamFilter::RunLengthDecode,
+                        _ => return None,
+                    };
+                    chain.push((filter, FilterDecodeParms::None));
+                }
+                let max_jpeg_bytes = 64 * 1024 * 1024;
+                let outer = match inflate::decode_filter_chain(&chain, &raw, max_jpeg_bytes) {
+                    Ok(b) => b,
+                    Err(err) => return Some(Err(err)),
                 };
-                chain.push((filter, FilterDecodeParms::None));
+                (ct, std::borrow::Cow::Owned(outer))
             }
-            let max_jpeg_bytes = max_pixels.saturating_mul(4);
-            let outer = match inflate::decode_filter_chain(&chain, raw, max_jpeg_bytes) {
-                Ok(b) => b,
-                Err(err) => return Some(Err(err)),
-            };
-            Some(jpeg::decode_jpeg_to_rgba_with_decode(
-                &outer,
-                max_pixels,
-                decode_invert,
-            ))
         }
-        _ => None,
+        _ => return None,
+    };
+
+    let decoded = match jpeg::decode_jpeg_downsampled(
+        &jpeg_bytes,
+        max_pixels.min(MAX_SINGLE_IMAGE_BYTES / 4),
+        ct,
+    ) {
+        Ok(d) => d,
+        Err(err) => return Some(Err(err)),
+    };
+
+    let is_nontrivial_cs = matches!(
+        resolved_cs,
+        Some(
+            crate::display_list::ResolvedCs::Separation { .. }
+                | crate::display_list::ResolvedCs::DeviceN { .. }
+                | crate::display_list::ResolvedCs::Indexed { .. }
+                | crate::display_list::ResolvedCs::Lab { .. }
+        )
+    );
+    let is_custom_decode = decode_arr.is_some_and(|arr| {
+        let all_default = arr.iter().all(|&(a, b)| a == 0.0 && b == 1.0);
+        let all_invert = arr.iter().all(|&(a, b)| a == 1.0 && b == 0.0);
+        !all_default && !all_invert
+    });
+
+    if let Some(cs) = resolved_cs
+        && (is_nontrivial_cs || is_custom_decode)
+        && usize::from(decoded.components) == cs.components()
+    {
+        let rgba = convert_cs_image_to_rgba(
+            &decoded.data,
+            decoded.width,
+            decoded.height,
+            8,
+            1,
+            cs,
+            decode_arr,
+            color_key_mask,
+        )?;
+        return Some(Ok((decoded.width, decoded.height, rgba)));
     }
+
+    let px_count = (decoded.width as usize).checked_mul(decoded.height as usize)?;
+    let mut out = vec![0u32; px_count];
+    match decoded.components {
+        1 => {
+            if decoded.data.len() < px_count {
+                return Some(Err(PdfError::FilterError("invalid jpeg decoded buffer")));
+            }
+            if decode_invert {
+                let inv: Vec<u8> = decoded.data[..px_count].iter().map(|&v| 255 - v).collect();
+                gray_to_srgb(&inv, &mut out);
+            } else {
+                gray_to_srgb(&decoded.data[..px_count], &mut out);
+            }
+        }
+        3 => {
+            let needed = px_count.checked_mul(3)?;
+            if decoded.data.len() < needed {
+                return Some(Err(PdfError::FilterError("invalid jpeg decoded buffer")));
+            }
+            for (i, dst) in out.iter_mut().enumerate() {
+                let off = i * 3;
+                let (r, g, b) = if decode_invert {
+                    (
+                        255 - decoded.data[off],
+                        255 - decoded.data[off + 1],
+                        255 - decoded.data[off + 2],
+                    )
+                } else {
+                    (
+                        decoded.data[off],
+                        decoded.data[off + 1],
+                        decoded.data[off + 2],
+                    )
+                };
+                *dst = rgba8(r, g, b, 255);
+            }
+        }
+        4 => {
+            let needed = px_count.checked_mul(4)?;
+            if decoded.data.len() < needed {
+                return Some(Err(PdfError::FilterError("invalid jpeg decoded buffer")));
+            }
+            if decode_invert {
+                let inv: Vec<u8> = decoded.data[..needed].iter().map(|&v| 255 - v).collect();
+                cmyk_to_srgb(&inv, &mut out);
+            } else {
+                cmyk_to_srgb(&decoded.data[..needed], &mut out);
+            }
+        }
+        _ => return Some(Err(PdfError::FilterError("invalid jpeg decoded buffer"))),
+    }
+    if let Some(mask) = color_key_mask {
+        apply_color_key_mask_to_rgba(&mut out, mask);
+    }
+    Some(Ok((decoded.width, decoded.height, out)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -432,6 +1183,76 @@ fn convert_raw_image_to_rgba(
                     *dst = rgba8(v, v, v, 255);
                 }
             }
+        }
+        return Some(out);
+    }
+
+    if bpc == 16 {
+        let resolved_cs = match cs {
+            ImageColorSpace::Unknown => {
+                if raw.len() == px_count.checked_mul(2)? {
+                    ImageColorSpace::DeviceGray
+                } else if raw.len() == px_count.checked_mul(6)? {
+                    ImageColorSpace::DeviceRgb
+                } else if raw.len() == px_count.checked_mul(8)? {
+                    ImageColorSpace::DeviceCmyk
+                } else {
+                    return None;
+                }
+            }
+            other => other,
+        };
+        let mut out = vec![0u32; px_count];
+        let map16 = |hi: u8, lo: u8| -> u8 {
+            let v = u16::from_be_bytes([hi, lo]);
+            let v = if decode_invert { u16::MAX - v } else { v };
+            (v >> 8) as u8
+        };
+        match resolved_cs {
+            ImageColorSpace::DeviceGray | ImageColorSpace::Indexed => {
+                let needed = px_count.checked_mul(2)?;
+                if raw.len() < needed {
+                    return None;
+                }
+                let mut gbuf = vec![0u8; px_count];
+                let (chunks, _) = raw[..needed].as_chunks::<2>();
+                for (dst, ch) in gbuf.iter_mut().zip(chunks) {
+                    *dst = map16(ch[0], ch[1]);
+                }
+                gray_to_srgb(&gbuf, &mut out);
+            }
+            ImageColorSpace::DeviceRgb => {
+                let needed = px_count.checked_mul(6)?;
+                if raw.len() < needed {
+                    return None;
+                }
+                let (chunks, _) = raw[..needed].as_chunks::<6>();
+                for (dst, ch) in out.iter_mut().zip(chunks) {
+                    *dst = rgba8(
+                        map16(ch[0], ch[1]),
+                        map16(ch[2], ch[3]),
+                        map16(ch[4], ch[5]),
+                        255,
+                    );
+                }
+            }
+            ImageColorSpace::DeviceCmyk => {
+                let needed = px_count.checked_mul(8)?;
+                if raw.len() < needed {
+                    return None;
+                }
+                let mut cbuf = vec![0u8; px_count.checked_mul(4)?];
+                let (dst_chunks, _) = cbuf.as_chunks_mut::<4>();
+                let (src_chunks, _) = raw[..needed].as_chunks::<8>();
+                for (dst4, ch) in dst_chunks.iter_mut().zip(src_chunks) {
+                    dst4[0] = map16(ch[0], ch[1]);
+                    dst4[1] = map16(ch[2], ch[3]);
+                    dst4[2] = map16(ch[4], ch[5]);
+                    dst4[3] = map16(ch[6], ch[7]);
+                }
+                cmyk_to_srgb(&cbuf, &mut out);
+            }
+            ImageColorSpace::Unknown => return None,
         }
         return Some(out);
     }
@@ -870,7 +1691,7 @@ fn prefetch_worker_loop(
                 .is_ok()
             {
                 font_cache.load_into_registry(&doc, &dl.fonts, &arena, &mut registry);
-                decode_page_images(&doc, &dl.images, &arena, &mut page_images);
+                decode_dl_images(&doc, &dl, &arena, &mut page_images);
                 loaded_page = Some(job.page);
             } else {
                 registry.clear();
@@ -1158,7 +1979,7 @@ impl ViewerEngine {
                 &self.arena,
                 &mut self.registry,
             );
-            decode_page_images(&doc, &self.dl.images, &self.arena, &mut self.page_images);
+            decode_dl_images(&doc, &self.dl, &self.arena, &mut self.page_images);
             self.loaded_page = Some(target);
             true
         } else {
@@ -1854,6 +2675,150 @@ pub struct ArenaPageOutput {
     pub w_px: u32,
     pub h_px: u32,
     pub rgb24: Vec<u8>,
+    /// Time spent compiling the content stream, loading fonts and decoding images.
+    pub prep_us: u64,
+    /// Time spent rasterizing tiles and packing them into `rgb24`.
+    pub raster_us: u64,
+}
+
+/// Per-thread private rasterization state (no sharing → no locks in the hot path).
+struct TileWorker {
+    atlas: GlyphAtlas,
+    scratch: RasterScratch,
+    tile: Box<[u32; TILE_PIXELS]>,
+}
+
+impl TileWorker {
+    fn new() -> Self {
+        Self {
+            atlas: GlyphAtlas::new(ATLAS_DIM, ATLAS_DIM),
+            scratch: RasterScratch::new(),
+            tile: alloc_tile_box(),
+        }
+    }
+}
+
+/// Raw output pointer shared by tile workers.
+///
+/// Every tile maps (through the page rotation, which is a bijection on pixel
+/// coordinates) to a disjoint set of output pixels, so concurrent writes never alias.
+#[derive(Clone, Copy)]
+struct SharedRgbOut {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: `SharedRgbOut` is only used inside `std::thread::scope` while the backing
+// `Vec<u8>` is alive and not otherwise accessed; each worker writes a disjoint pixel set.
+unsafe impl Send for SharedRgbOut {}
+// SAFETY: see `Send` above — no two threads ever write the same byte.
+unsafe impl Sync for SharedRgbOut {}
+
+/// Immutable per-page geometry shared by all tile workers.
+#[derive(Clone, Copy)]
+struct PageGeom {
+    raw_h_pt: f32,
+    media_x0: f32,
+    media_y0: f32,
+    zoom: f32,
+    rot: u16,
+    unrot_w: usize,
+    unrot_h: usize,
+    w_out: usize,
+    tiles_x: usize,
+}
+
+/// Rasterizes tile `idx` with worker-private state and packs it into the shared RGB24 output.
+#[inline]
+fn render_arena_tile(
+    idx: usize,
+    g: PageGeom,
+    dl: &DisplayList,
+    registry: &FontRegistry,
+    views: &[DecodedImage<'_>],
+    w: &mut TileWorker,
+    out: SharedRgbOut,
+) {
+    let tx = idx % g.tiles_x;
+    let ty = idx / g.tiles_x;
+    let ux0 = tx * TILE_SIZE;
+    let uy0 = ty * TILE_SIZE;
+    let col_end = (ux0 + TILE_SIZE).min(g.unrot_w);
+    let row_end = (uy0 + TILE_SIZE).min(g.unrot_h);
+    let view = TileView {
+        page_height: g.raw_h_pt,
+        media_x0: g.media_x0,
+        media_y0: g.media_y0,
+        zoom: g.zoom,
+        tile_x: tx as i32,
+        tile_y: ty as i32,
+    };
+    render_tile_with_scratch(
+        dl,
+        view,
+        registry,
+        &mut w.atlas,
+        views,
+        &mut w.scratch,
+        &mut w.tile,
+    );
+
+    let tile = &w.tile;
+    if g.rot == 0 {
+        let n = col_end - ux0;
+        for uy in uy0..row_end {
+            let src = &tile[(uy - uy0) * TILE_SIZE..(uy - uy0) * TILE_SIZE + n];
+            let dst_off = (uy * g.w_out + ux0) * 3;
+            debug_assert!(dst_off + n * 3 <= out.len);
+            // SAFETY: `dst_off + 3n <= out.len` because `uy < unrot_h == h_px` and
+            // `ux0 + n <= unrot_w == w_out`; the row span belongs exclusively to this tile.
+            let dst = unsafe { core::slice::from_raw_parts_mut(out.ptr.add(dst_off), n * 3) };
+            pack_rgba_row_to_rgb24(src, dst);
+        }
+        return;
+    }
+    for uy in uy0..row_end {
+        let src_row = (uy - uy0) * TILE_SIZE;
+        for ux in ux0..col_end {
+            let [r, gg, b, _a] = tile[src_row + (ux - ux0)].to_le_bytes();
+            let (ox, oy) = match g.rot {
+                90 => (g.unrot_h - 1 - uy, ux),
+                180 => (g.unrot_w - 1 - ux, g.unrot_h - 1 - uy),
+                270 => (uy, g.unrot_w - 1 - ux),
+                _ => (ux, uy),
+            };
+            let dst = (oy * g.w_out + ox) * 3;
+            debug_assert!(dst + 3 <= out.len);
+            // SAFETY: the rotation maps `(ux, uy)` bijectively into `[0,w_out)x[0,h_out)`,
+            // so `dst + 3 <= out.len` and this pixel is written by exactly one tile.
+            unsafe {
+                *out.ptr.add(dst) = r;
+                *out.ptr.add(dst + 1) = gg;
+                *out.ptr.add(dst + 2) = b;
+            }
+        }
+    }
+}
+
+/// Packs `RGBA8888` (little-endian `u32`) pixels into tightly packed `RGB24`.
+#[inline]
+fn pack_rgba_row_to_rgb24(src: &[u32], dst: &mut [u8]) {
+    debug_assert_eq!(dst.len(), src.len() * 3);
+    crate::simd_asm::pack_rgba_to_rgb24(src, dst);
+}
+
+/// Default worker count: `ZPDF_THREADS` env override, else all hardware threads.
+fn default_render_threads() -> usize {
+    if let Some(v) = std::env::var_os("ZPDF_THREADS")
+        && let Some(n) = v.to_str().and_then(|s| s.parse::<usize>().ok())
+        && n > 0
+    {
+        return n.min(64);
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 64)
 }
 
 /// Headless single-session renderer implementing the PDF Arena adapter protocol.
@@ -1864,8 +2829,8 @@ pub struct ArenaRenderer {
     compiler: ContentCompiler,
     font_cache: DocumentFontCache,
     registry: FontRegistry,
-    atlas: GlyphAtlas,
-    raster_scratch: RasterScratch,
+    workers: Vec<TileWorker>,
+    threads: usize,
     page_images: Vec<OwnedImage>,
     page_count: u32,
 }
@@ -1886,13 +2851,23 @@ impl ArenaRenderer {
                 compiler: ContentCompiler::new(),
                 font_cache: DocumentFontCache::new(FONT_CACHE_CAP),
                 registry: FontRegistry::new(),
-                atlas: GlyphAtlas::new(ATLAS_DIM, ATLAS_DIM),
-                raster_scratch: RasterScratch::new(),
+                workers: vec![TileWorker::new()],
+                threads: default_render_threads(),
                 page_images: Vec::new(),
                 page_count,
             },
             page_count,
         ))
+    }
+
+    /// Overrides the number of tile-rasterization threads (`1` = single-threaded).
+    pub fn set_threads(&mut self, n: usize) {
+        self.threads = n.clamp(1, 64);
+    }
+
+    /// Current number of tile-rasterization threads.
+    pub fn threads(&self) -> usize {
+        self.threads
     }
 
     /// Renders 1-based `page_1based` fitted so its longest side equals `lado_px`.
@@ -1910,16 +2885,16 @@ impl ArenaRenderer {
             return Err(PdfError::PageOutOfRange);
         }
 
+        let prep_t0 = Instant::now();
         self.arena.reset();
         self.dl.clear();
-        self.atlas.clear();
 
         let doc = PdfDoc::new(self.shared.file.as_bytes(), &self.shared.xref);
         self.compiler
             .compile_page_into(&doc, page_1based - 1, &self.arena, &mut self.dl)?;
         self.font_cache
             .load_into_registry(&doc, &self.dl.fonts, &self.arena, &mut self.registry);
-        decode_page_images(&doc, &self.dl.images, &self.arena, &mut self.page_images);
+        decode_dl_images(&doc, &self.dl, &self.arena, &mut self.page_images);
 
         let cb = self.dl.crop_box;
         let mb = self.dl.media_box;
@@ -1966,54 +2941,81 @@ impl ArenaRenderer {
         };
         let zoom = (lado_px as f64 / out_w_pt.max(out_h_pt)) as f32;
         let w_out = w_px as usize;
+        let prep_us = prep_t0.elapsed().as_micros() as u64;
+
+        let raster_t0 = Instant::now();
         let mut rgb24 = vec![255u8; rgb_bytes];
-        let mut tile = alloc_tile_box();
         let views = image_views(&self.page_images);
 
         let tiles_x = unrot_w.div_ceil(TILE_SIZE);
         let tiles_y = unrot_h.div_ceil(TILE_SIZE);
-        for ty in 0..tiles_y {
-            let uy0 = ty * TILE_SIZE;
-            let row_end = (uy0 + TILE_SIZE).min(unrot_h);
-            for tx in 0..tiles_x {
-                let ux0 = tx * TILE_SIZE;
-                let col_end = (ux0 + TILE_SIZE).min(unrot_w);
-                let view = TileView {
-                    page_height: raw_h_pt as f32,
-                    media_x0: bx[0],
-                    media_y0: bx[1],
-                    zoom,
-                    tile_x: tx as i32,
-                    tile_y: ty as i32,
-                };
-                render_tile_with_scratch(
-                    &self.dl,
-                    view,
-                    &self.registry,
-                    &mut self.atlas,
-                    &views,
-                    &mut self.raster_scratch,
-                    &mut tile,
-                );
+        let n_tiles = tiles_x * tiles_y;
+        let geom = PageGeom {
+            raw_h_pt: raw_h_pt as f32,
+            media_x0: bx[0],
+            media_y0: bx[1],
+            zoom,
+            rot,
+            unrot_w,
+            unrot_h,
+            w_out,
+            tiles_x,
+        };
+        let out = SharedRgbOut {
+            ptr: rgb24.as_mut_ptr(),
+            len: rgb24.len(),
+        };
 
-                for uy in uy0..row_end {
-                    let src_row = (uy - uy0) * TILE_SIZE;
-                    for ux in ux0..col_end {
-                        let [r, g, b, _a] = tile[src_row + (ux - ux0)].to_le_bytes();
-                        let (ox, oy) = match rot {
-                            90 => (unrot_h - 1 - uy, ux),
-                            180 => (unrot_w - 1 - ux, unrot_h - 1 - uy),
-                            270 => (uy, unrot_w - 1 - ux),
-                            _ => (ux, uy),
-                        };
-                        let dst = (oy * w_out + ox) * 3;
-                        rgb24[dst] = r;
-                        rgb24[dst + 1] = g;
-                        rgb24[dst + 2] = b;
-                    }
-                }
-            }
+        let n_threads = if n_tiles <= 2 {
+            1
+        } else {
+            self.threads.min(n_tiles).max(1)
+        };
+        while self.workers.len() < n_threads {
+            self.workers.push(TileWorker::new());
         }
+        for w in &mut self.workers[..n_threads] {
+            w.atlas.clear();
+        }
+
+        let dl = &self.dl;
+        let registry = &self.registry;
+        let views = &views[..];
+        if n_threads == 1 {
+            let w = &mut self.workers[0];
+            for idx in 0..n_tiles {
+                render_arena_tile(idx, geom, dl, registry, views, w, out);
+            }
+        } else {
+            // Dynamic work distribution: a single relaxed atomic counter hands out tile
+            // indices (row-major), so dense tiles don't stall a statically assigned thread.
+            let next = core::sync::atomic::AtomicUsize::new(0);
+            let next = &next;
+            let (main_w, rest) = self.workers[..n_threads]
+                .split_first_mut()
+                .unwrap_or_else(|| unreachable!());
+            std::thread::scope(|s| {
+                for w in rest.iter_mut() {
+                    s.spawn(move || {
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            if idx >= n_tiles {
+                                break;
+                            }
+                            render_arena_tile(idx, geom, dl, registry, views, w, out);
+                        }
+                    });
+                }
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= n_tiles {
+                        break;
+                    }
+                    render_arena_tile(idx, geom, dl, registry, views, main_w, out);
+                }
+            });
+        }
+        let raster_us = raster_t0.elapsed().as_micros() as u64;
 
         Ok(ArenaPageOutput {
             w_pt: out_w_pt * f64::from(self.dl.user_unit),
@@ -2021,6 +3023,8 @@ impl ArenaRenderer {
             w_px,
             h_px,
             rgb24,
+            prep_us,
+            raster_us,
         })
     }
 }
@@ -2503,6 +3507,75 @@ mod tests {
     }
 
     #[test]
+    fn dct_image_with_separation_colorspace_maps_tint() {
+        // Minimal 8x8 1-component baseline JPEG with DC=0 (level-shifted to 128, tint ~= 0.5).
+        let mut jpeg_bytes = Vec::new();
+        jpeg_bytes.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xDB, 0x00, 67, 0x00]);
+        jpeg_bytes.extend_from_slice(&[1u8; 64]);
+        jpeg_bytes.extend_from_slice(&[0xFF, 0xC0, 0x00, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+        jpeg_bytes.extend_from_slice(&[
+            0xFF, 0xC4, 0x00, 20, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        ]);
+        jpeg_bytes.extend_from_slice(&[
+            0xFF, 0xC4, 0x00, 20, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        ]);
+        jpeg_bytes.extend_from_slice(&[0xFF, 0xDA, 0x00, 8, 1, 1, 0x00, 0, 63, 0]);
+        // DC=0 (symbol 0 -> bit 0), EOB (symbol 0 -> bit 0), padded with 1s.
+        jpeg_bytes.push(0x3F);
+        jpeg_bytes.extend_from_slice(&[0xFF, 0xD9]);
+
+        // Separation tint transform: maps tint t in [0,1] to RGB (t, 0, 0) via Exponential (FunctionType 2).
+        let img_obj = format!(
+            "<< /Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace [/Separation /Spot /DeviceRGB << /FunctionType 2 /Domain [0 1] /C0 [0 0 0] /C1 [1 0 0] /N 1 >>] /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+            jpeg_bytes.len()
+        )
+        .into_bytes()
+        .into_iter()
+        .chain(jpeg_bytes.iter().copied())
+        .chain(b"\nendstream".iter().copied())
+        .collect::<Vec<u8>>();
+
+        let content = b"q 100 0 0 100 10 10 cm /Im0 Do Q";
+        let content_obj = format!("<< /Length {} >>\nstream\n", content.len())
+            .into_bytes()
+            .into_iter()
+            .chain(content.iter().copied())
+            .chain(b"\nendstream".iter().copied())
+            .collect::<Vec<u8>>();
+
+        let pdf = build_traditional_pdf(
+            &[
+                (1, 0, b"<< /Type /Catalog /Pages 2 0 R >>"),
+                (
+                    2,
+                    0,
+                    b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 200 200] >>",
+                ),
+                (
+                    3,
+                    0,
+                    b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>",
+                ),
+                (4, 0, &content_obj),
+                (5, 0, &img_obj),
+            ],
+            1,
+        );
+
+        let tmp = TempPdfFile::new("dct_jpeg_sep", &pdf);
+        let mut engine = ViewerEngine::open(&tmp.path, 256, 256, false).expect("engine");
+        let mut fb = vec![0u32; 256 * 256];
+        let _ = engine.composite_frame(&mut fb, 256, 256);
+
+        let px = fb[140 * 256 + 60];
+        let [b, g, r, _a] = px.to_le_bytes();
+        assert!(
+            r > 100 && g < 10 && b < 10,
+            "expected Separation red tint pixel, got rgb=({r},{g},{b})"
+        );
+    }
+
+    #[test]
     fn arena_renderer_respects_rotation_and_dimensions() {
         let pdf = build_traditional_pdf(
             &[
@@ -2533,5 +3606,127 @@ mod tests {
             r.render_page_rgb24(3, 200).err(),
             Some(PdfError::PageOutOfRange)
         );
+    }
+
+    #[test]
+    fn compute_downsample_step_bounds_huge_image() {
+        let step = compute_downsample_step(8100, 8100, MAX_SINGLE_IMAGE_BYTES);
+        assert_eq!(step, 3);
+        let dw = 8100u32.div_ceil(step) as usize;
+        let dh = 8100u32.div_ceil(step) as usize;
+        assert!(dw * dh * 4 <= MAX_SINGLE_IMAGE_BYTES);
+        assert_eq!(compute_downsample_step(64, 64, MAX_SINGLE_IMAGE_BYTES), 1);
+    }
+
+    #[test]
+    fn smask_overrides_color_key_mask() {
+        // Minimal PDF with 1x1 red image having both `/Mask [255 255 0 0 0 0]` and an opaque `/SMask`.
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let off1 = pdf.len();
+        pdf.extend_from_slice(
+            b"1 0 obj\n<< /Type /Image /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Mask [255 255 0 0 0 0] /SMask 2 0 R /Length 3 >>\nstream\n\xFF\x00\x00\nendstream\nendobj\n",
+        );
+        let off2 = pdf.len();
+        pdf.extend_from_slice(
+            b"2 0 obj\n<< /Type /Image /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >>\nstream\n\xFF\nendstream\nendobj\n",
+        );
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "xref\n0 3\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00000 n \ntrailer\n<< /Size 3 >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let xref = crate::pdf::XRefTable::parse(&pdf).expect("parse xref");
+        let doc = PdfDoc::new(&pdf, &xref);
+        let arena = PageArena::new(64 * 1024).expect("arena");
+        let mut dl = DisplayList::new();
+        dl.images.push_ex(
+            [0.0, 0.0, 1.0, 1.0],
+            crate::display_list::StreamSpan {
+                obj_num: 1,
+                span: crate::Span::new(0, 0),
+                width: 1,
+                height: 1,
+                bits_per_component: 8,
+                color_space: ImageColorSpace::DeviceRgb,
+            },
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            0,
+            crate::display_list::BlendMode::Normal,
+            false,
+            0xFF00_0000,
+            false,
+        );
+        let mut imgs = Vec::new();
+        decode_dl_images(&doc, &dl, &arena, &mut imgs);
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].pixels[0], rgba8(255, 0, 0, 255));
+    }
+
+    #[test]
+    fn convert_cs_downsample_box_averages_block() {
+        // 2x2 alternating black/white grayscale image with step=2 -> averages to mid-gray.
+        let raw = [0u8, 255, 255, 0];
+        let cs = crate::display_list::ResolvedCs::Gray;
+        let px = convert_cs_image_to_rgba(&raw, 2, 2, 8, 2, &cs, None, None).expect("box avg");
+        assert_eq!(px.len(), 1);
+        let [r, g, b, a] = px[0].to_le_bytes();
+        assert_eq!((r, g, b, a), (128, 128, 128, 255));
+    }
+
+    #[test]
+    fn color_key_mask_zeros_matching_rgb_pixels() {
+        let mut pixels = vec![rgba8(45, 213, 109, 255), rgba8(10, 20, 30, 255)];
+        let mask = [(43, 47), (211, 215), (107, 111)];
+        apply_color_key_mask_to_rgba(&mut pixels, &mask);
+        assert_eq!(pixels[0].to_le_bytes()[3], 0);
+        assert_eq!(pixels[1].to_le_bytes()[3], 255);
+    }
+
+    #[test]
+    fn unmatte_rgba_recovers_original_color() {
+        // Matte = 0.0 (black), original = 0.8 (204), alpha = 0.5 (128) -> premultiplied ~102.
+        let (r, g, b) = unmatte_rgba_pixel(102, 51, 0, 128, &[0.0]);
+        assert!((i32::from(r) - 203).abs() <= 2, "got r={r}");
+        assert!((i32::from(g) - 102).abs() <= 2, "got g={g}");
+        assert_eq!(b, 0);
+        assert_eq!(unmatte_rgba_pixel(100, 100, 100, 0, &[0.0]), (0, 0, 0));
+    }
+
+    #[test]
+    fn convert_raw_16bpc_rgb_and_invert() {
+        let raw = [0x80u8, 0x00, 0xFF, 0xFF, 0x00, 0x00];
+        let px =
+            convert_raw_image_to_rgba(&raw, 1, 1, 16, ImageColorSpace::DeviceRgb, false, 0, false)
+                .expect("16bpc rgb");
+        assert_eq!(px, vec![rgba8(128, 255, 0, 255)]);
+
+        let inv =
+            convert_raw_image_to_rgba(&raw, 1, 1, 16, ImageColorSpace::DeviceRgb, false, 0, true)
+                .expect("16bpc rgb inverted");
+        assert_eq!(inv, vec![rgba8(127, 0, 255, 255)]);
+    }
+
+    #[test]
+    fn convert_cs_4bpc_with_decode_and_color_key() {
+        // 2x1 4-bpc RGB image: pixel0 = (15, 0, 15), pixel1 = (8, 8, 8) -> 3 bytes.
+        let raw = [0xF0u8, 0xF8u8, 0x88u8];
+        let cs = crate::display_list::ResolvedCs::Rgb;
+        let mask = [(7, 9), (7, 9), (7, 9)];
+        let px = convert_cs_image_to_rgba(
+            &raw,
+            2,
+            1,
+            4,
+            1,
+            &cs,
+            Some(&[(0.0, 1.0), (0.0, 1.0), (0.0, 1.0)]),
+            Some(&mask),
+        )
+        .expect("4bpc cs");
+        assert_eq!(px[0], rgba8(255, 0, 255, 255));
+        assert_eq!(px[1].to_le_bytes()[3], 0);
     }
 }
