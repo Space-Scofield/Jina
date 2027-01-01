@@ -149,10 +149,10 @@ fn print_usage() {
     let mut out = OutBuf::new(STDERR_FD);
     #[cfg(feature = "bench")]
     out.push_str(
-        "usage:\n  zpdf <file.pdf>\n  zpdf --inspect <file.pdf>\n  zpdf --self-bench\n  zpdf --bench-file <file.pdf> [query]\n",
+        "usage:\n  jina <file.pdf>\n  jina <file.pdf> LADO_PX PREFIJO PAGINA...\n  jina --inspect <file.pdf>\n  jina --self-bench\n  jina --bench-file <file.pdf> [query]\n",
     );
     #[cfg(not(feature = "bench"))]
-    out.push_str("usage:\n  zpdf <file.pdf>\n  zpdf --inspect <file.pdf>\n");
+    out.push_str("usage:\n  jina <file.pdf>\n  jina <file.pdf> LADO_PX PREFIJO PAGINA...\n  jina --inspect <file.pdf>\n");
     out.flush();
 }
 
@@ -164,6 +164,8 @@ fn print_cpu_features(f: CpuFeatures) {
     out.push_bool(f.avx512f);
     out.push_str(" bmi2=");
     out.push_bool(f.bmi2);
+    out.push_str(" neon=");
+    out.push_bool(f.neon);
     out.push_str("\n");
     out.flush();
 }
@@ -1554,7 +1556,7 @@ fn run_arena_cli(
     use core::fmt::Write as _;
     use std::io::Write as _;
 
-    emit_arena_line("{\"paso\":\"motor\",\"nombre\":\"zpdf\",\"version\":\"0.1.0\"}");
+    emit_arena_line("{\"paso\":\"motor\",\"nombre\":\"Jina\",\"version\":\"0.1.0\"}");
 
     let Ok(lado_px) = lado_os.to_str().unwrap_or("").parse::<u32>() else {
         emit_arena_error("abrir", None, "invalid lado_px");
@@ -1645,6 +1647,15 @@ fn main() -> ExitCode {
     };
 
     if let Some(arg2) = args.next() {
+        // PDF Arena standard protocol: `jina file.pdf LADO_PX PREFIJO PAGINA...` (no flag).
+        if !arg1.to_string_lossy().starts_with("--") {
+            let pages: Vec<std::ffi::OsString> = args.collect();
+            if pages.len() < 2 {
+                print_usage();
+                return ExitCode::from(1);
+            }
+            return run_arena_cli(&arg1, &arg2, &pages[0], &pages[1..]);
+        }
         if arg1 == "--arena" {
             let Some(lado_os) = args.next() else {
                 print_usage();
