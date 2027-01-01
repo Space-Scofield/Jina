@@ -4,9 +4,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
 use zpdf::mmap::MmapFile;
+#[cfg(target_os = "linux")]
 use zpdf::sys::{self, POLLIN};
 use zpdf::viewer::{InputMode, ViewerEngine};
+#[cfg(target_os = "linux")]
 use zpdf::wayland::WaylandWindow;
 use zpdf::window::{Key, Modifiers, WindowEvent};
 
@@ -38,8 +41,10 @@ impl Drop for TempPdf {
 }
 
 /// RAII file descriptor guard for mock compositor threads.
+#[cfg(target_os = "linux")]
 struct FdGuard(i32);
 
+#[cfg(target_os = "linux")]
 impl Drop for FdGuard {
     fn drop(&mut self) {
         if self.0 >= 0 {
@@ -258,325 +263,331 @@ fn viewer_navigation_zoom_search_and_page_jump_from_disk() {
 // Test 2: Mock Wayland Compositor End-to-End Present + Input
 // ---------------------------------------------------------------------------
 
-const WL_DISPLAY_ID: u32 = 1;
-const WL_REGISTRY_ID: u32 = 2;
+#[cfg(target_os = "linux")]
+mod wayland_mock {
+    use super::*;
 
-const WL_DISPLAY_SYNC: u16 = 0;
-const WL_DISPLAY_GET_REGISTRY: u16 = 1;
-const WL_REGISTRY_BIND: u16 = 0;
-const WL_COMPOSITOR_CREATE_SURFACE: u16 = 0;
-const WL_SHM_CREATE_POOL: u16 = 0;
-const WL_SHM_POOL_CREATE_BUFFER: u16 = 0;
-const WL_SURFACE_ATTACH: u16 = 1;
-const WL_SURFACE_COMMIT: u16 = 6;
-const WL_SURFACE_DAMAGE_BUFFER: u16 = 9;
-const XDG_WM_BASE_GET_XDG_SURFACE: u16 = 2;
-const XDG_WM_BASE_PONG: u16 = 3;
-const XDG_SURFACE_GET_TOPLEVEL: u16 = 1;
-const XDG_SURFACE_ACK_CONFIGURE: u16 = 4;
-const XDG_TOPLEVEL_SET_TITLE: u16 = 2;
-const WL_SEAT_GET_KEYBOARD: u16 = 1;
+    const WL_DISPLAY_ID: u32 = 1;
+    const WL_REGISTRY_ID: u32 = 2;
 
-const WL_REGISTRY_EVENT_GLOBAL: u16 = 0;
-const WL_CALLBACK_EVENT_DONE: u16 = 0;
-const XDG_WM_BASE_EVENT_PING: u16 = 0;
-const XDG_SURFACE_EVENT_CONFIGURE: u16 = 0;
-const XDG_TOPLEVEL_EVENT_CLOSE: u16 = 1;
-const WL_SEAT_EVENT_CAPABILITIES: u16 = 0;
-const WL_KEYBOARD_EVENT_KEY: u16 = 3;
-const WL_BUFFER_EVENT_RELEASE: u16 = 0;
+    const WL_DISPLAY_SYNC: u16 = 0;
+    const WL_DISPLAY_GET_REGISTRY: u16 = 1;
+    const WL_REGISTRY_BIND: u16 = 0;
+    const WL_COMPOSITOR_CREATE_SURFACE: u16 = 0;
+    const WL_SHM_CREATE_POOL: u16 = 0;
+    const WL_SHM_POOL_CREATE_BUFFER: u16 = 0;
+    const WL_SURFACE_ATTACH: u16 = 1;
+    const WL_SURFACE_COMMIT: u16 = 6;
+    const WL_SURFACE_DAMAGE_BUFFER: u16 = 9;
+    const XDG_WM_BASE_GET_XDG_SURFACE: u16 = 2;
+    const XDG_WM_BASE_PONG: u16 = 3;
+    const XDG_SURFACE_GET_TOPLEVEL: u16 = 1;
+    const XDG_SURFACE_ACK_CONFIGURE: u16 = 4;
+    const XDG_TOPLEVEL_SET_TITLE: u16 = 2;
+    const WL_SEAT_GET_KEYBOARD: u16 = 1;
 
-fn push_words(buf: &mut Vec<u8>, obj_id: u32, opcode: u16, args: &[u32]) {
-    let total_size = 8 + args.len() * 4;
-    buf.reserve(total_size);
-    buf.extend_from_slice(&obj_id.to_le_bytes());
-    buf.extend_from_slice(&(((total_size as u32) << 16) | u32::from(opcode)).to_le_bytes());
-    for &w in args {
-        buf.extend_from_slice(&w.to_le_bytes());
-    }
-}
+    const WL_REGISTRY_EVENT_GLOBAL: u16 = 0;
+    const WL_CALLBACK_EVENT_DONE: u16 = 0;
+    const XDG_WM_BASE_EVENT_PING: u16 = 0;
+    const XDG_SURFACE_EVENT_CONFIGURE: u16 = 0;
+    const XDG_TOPLEVEL_EVENT_CLOSE: u16 = 1;
+    const WL_SEAT_EVENT_CAPABILITIES: u16 = 0;
+    const WL_KEYBOARD_EVENT_KEY: u16 = 3;
+    const WL_BUFFER_EVENT_RELEASE: u16 = 0;
 
-fn push_global_event(buf: &mut Vec<u8>, name: u32, iface: &[u8], version: u32) {
-    let str_len_nul = iface.len() + 1;
-    let str_padded = (str_len_nul + 3) & !3;
-    let total_size = 8 + 4 + 4 + str_padded + 4;
-    buf.extend_from_slice(&WL_REGISTRY_ID.to_le_bytes());
-    buf.extend_from_slice(
-        &(((total_size as u32) << 16) | u32::from(WL_REGISTRY_EVENT_GLOBAL)).to_le_bytes(),
-    );
-    buf.extend_from_slice(&name.to_le_bytes());
-    buf.extend_from_slice(&(str_len_nul as u32).to_le_bytes());
-    buf.extend_from_slice(iface);
-    buf.push(0);
-    for _ in 0..(str_padded - str_len_nul) {
-        buf.push(0);
-    }
-    buf.extend_from_slice(&version.to_le_bytes());
-}
-
-fn read_u32(data: &[u8], off: &mut usize) -> u32 {
-    let val = u32::from_le_bytes([data[*off], data[*off + 1], data[*off + 2], data[*off + 3]]);
-    *off += 4;
-    val
-}
-
-fn read_i32(data: &[u8], off: &mut usize) -> i32 {
-    read_u32(data, off) as i32
-}
-
-fn read_str<'a>(data: &'a [u8], off: &mut usize) -> &'a [u8] {
-    let len_incl_nul = read_u32(data, off) as usize;
-    assert!(len_incl_nul > 0);
-    let padded = (len_incl_nul + 3) & !3;
-    let s = &data[*off..*off + len_incl_nul - 1];
-    *off += padded;
-    s
-}
-
-fn srv_send_all(fd: i32, mut data: &[u8]) {
-    while !data.is_empty() {
-        // SAFETY: `fd` is a valid open socket owned by the mock compositor thread.
-        let n = unsafe { sys::send_bytes_with_fd(fd, data, None) }.expect("srv send");
-        assert!(n > 0);
-        data = &data[n..];
-    }
-}
-
-fn srv_next_msg(fd: i32, rx: &mut Vec<u8>, fds: &mut Vec<i32>) -> (u32, u16, Vec<u8>) {
-    loop {
-        if rx.len() >= 8 {
-            let obj_id = u32::from_le_bytes([rx[0], rx[1], rx[2], rx[3]]);
-            let hdr = u32::from_le_bytes([rx[4], rx[5], rx[6], rx[7]]);
-            let size = (hdr >> 16) as usize;
-            let op = (hdr & 0xFFFF) as u16;
-            assert!(size >= 8 && (size & 3) == 0);
-            if rx.len() >= size {
-                let payload = rx[8..size].to_vec();
-                rx.drain(..size);
-                return (obj_id, op, payload);
-            }
+    fn push_words(buf: &mut Vec<u8>, obj_id: u32, opcode: u16, args: &[u32]) {
+        let total_size = 8 + args.len() * 4;
+        buf.reserve(total_size);
+        buf.extend_from_slice(&obj_id.to_le_bytes());
+        buf.extend_from_slice(&(((total_size as u32) << 16) | u32::from(opcode)).to_le_bytes());
+        for &w in args {
+            buf.extend_from_slice(&w.to_le_bytes());
         }
+    }
 
-        // SAFETY: `fd` is a valid open socket owned by the mock compositor thread.
-        let rev = unsafe { sys::poll_fd(fd, POLLIN, 2000) }.expect("srv poll");
-        assert_ne!(
-            rev & POLLIN,
-            0,
-            "mock compositor timed out waiting for client"
+    fn push_global_event(buf: &mut Vec<u8>, name: u32, iface: &[u8], version: u32) {
+        let str_len_nul = iface.len() + 1;
+        let str_padded = (str_len_nul + 3) & !3;
+        let total_size = 8 + 4 + 4 + str_padded + 4;
+        buf.extend_from_slice(&WL_REGISTRY_ID.to_le_bytes());
+        buf.extend_from_slice(
+            &(((total_size as u32) << 16) | u32::from(WL_REGISTRY_EVENT_GLOBAL)).to_le_bytes(),
         );
+        buf.extend_from_slice(&name.to_le_bytes());
+        buf.extend_from_slice(&(str_len_nul as u32).to_le_bytes());
+        buf.extend_from_slice(iface);
+        buf.push(0);
+        for _ in 0..(str_padded - str_len_nul) {
+            buf.push(0);
+        }
+        buf.extend_from_slice(&version.to_le_bytes());
+    }
 
-        let mut tmp = [0u8; 4096];
-        // SAFETY: `fd` is a valid open socket and `tmp` is a writable stack buffer.
-        if let Some((n, opt_fd)) =
-            unsafe { sys::recv_bytes_with_fd(fd, &mut tmp) }.expect("srv recvmsg")
-        {
-            assert!(n > 0, "mock compositor saw unexpected EOF");
-            rx.extend_from_slice(&tmp[..n]);
-            if let Some(passed) = opt_fd {
-                fds.push(passed);
+    fn read_u32(data: &[u8], off: &mut usize) -> u32 {
+        let val = u32::from_le_bytes([data[*off], data[*off + 1], data[*off + 2], data[*off + 3]]);
+        *off += 4;
+        val
+    }
+
+    fn read_i32(data: &[u8], off: &mut usize) -> i32 {
+        read_u32(data, off) as i32
+    }
+
+    fn read_str<'a>(data: &'a [u8], off: &mut usize) -> &'a [u8] {
+        let len_incl_nul = read_u32(data, off) as usize;
+        assert!(len_incl_nul > 0);
+        let padded = (len_incl_nul + 3) & !3;
+        let s = &data[*off..*off + len_incl_nul - 1];
+        *off += padded;
+        s
+    }
+
+    fn srv_send_all(fd: i32, mut data: &[u8]) {
+        while !data.is_empty() {
+            // SAFETY: `fd` is a valid open socket owned by the mock compositor thread.
+            let n = unsafe { sys::send_bytes_with_fd(fd, data, None) }.expect("srv send");
+            assert!(n > 0);
+            data = &data[n..];
+        }
+    }
+
+    fn srv_next_msg(fd: i32, rx: &mut Vec<u8>, fds: &mut Vec<i32>) -> (u32, u16, Vec<u8>) {
+        loop {
+            if rx.len() >= 8 {
+                let obj_id = u32::from_le_bytes([rx[0], rx[1], rx[2], rx[3]]);
+                let hdr = u32::from_le_bytes([rx[4], rx[5], rx[6], rx[7]]);
+                let size = (hdr >> 16) as usize;
+                let op = (hdr & 0xFFFF) as u16;
+                assert!(size >= 8 && (size & 3) == 0);
+                if rx.len() >= size {
+                    let payload = rx[8..size].to_vec();
+                    rx.drain(..size);
+                    return (obj_id, op, payload);
+                }
+            }
+
+            // SAFETY: `fd` is a valid open socket owned by the mock compositor thread.
+            let rev = unsafe { sys::poll_fd(fd, POLLIN, 2000) }.expect("srv poll");
+            assert_ne!(
+                rev & POLLIN,
+                0,
+                "mock compositor timed out waiting for client"
+            );
+
+            let mut tmp = [0u8; 4096];
+            // SAFETY: `fd` is a valid open socket and `tmp` is a writable stack buffer.
+            if let Some((n, opt_fd)) =
+                unsafe { sys::recv_bytes_with_fd(fd, &mut tmp) }.expect("srv recvmsg")
+            {
+                assert!(n > 0, "mock compositor saw unexpected EOF");
+                rx.extend_from_slice(&tmp[..n]);
+                if let Some(passed) = opt_fd {
+                    fds.push(passed);
+                }
             }
         }
     }
-}
 
-#[test]
-fn wayland_mock_compositor_end_to_end_present_and_input() {
-    let page_stream = b"0.15 0.35 0.85 rg 16 620 140 140 re f \
+    #[test]
+    fn wayland_mock_compositor_end_to_end_present_and_input() {
+        let page_stream = b"0.15 0.35 0.85 rg 16 620 140 140 re f \
                         0.90 0.25 0.20 rg 90 560 110 80 re f \
                         BT /F1 18 Tf 0 0 0 rg 24 720 Td (WaylandTest) Tj ET";
-    let pdf_bytes = build_pdf_from_page_streams(&[page_stream]);
-    let tmp = TempPdf::new("wayland_e2e", &pdf_bytes);
+        let pdf_bytes = build_pdf_from_page_streams(&[page_stream]);
+        let tmp = TempPdf::new("wayland_e2e", &pdf_bytes);
 
-    let (client_fd, server_fd) = sys::unix_socketpair(true).expect("unix_socketpair");
+        let (client_fd, server_fd) = sys::unix_socketpair(true).expect("unix_socketpair");
 
-    let server = thread::spawn(move || {
-        let _srv_guard = FdGuard(server_fd);
-        let mut rx = Vec::new();
-        let mut got_fds = Vec::new();
+        let server = thread::spawn(move || {
+            let _srv_guard = FdGuard(server_fd);
+            let mut rx = Vec::new();
+            let mut got_fds = Vec::new();
 
-        // 1. Handshake: get_registry + sync.
-        let (obj0, op0, p0) = srv_next_msg(server_fd, &mut rx, &mut got_fds);
-        assert_eq!((obj0, op0), (WL_DISPLAY_ID, WL_DISPLAY_GET_REGISTRY));
-        let mut off = 0;
-        let reg_id = read_u32(&p0, &mut off);
-        assert_eq!(reg_id, WL_REGISTRY_ID);
+            // 1. Handshake: get_registry + sync.
+            let (obj0, op0, p0) = srv_next_msg(server_fd, &mut rx, &mut got_fds);
+            assert_eq!((obj0, op0), (WL_DISPLAY_ID, WL_DISPLAY_GET_REGISTRY));
+            let mut off = 0;
+            let reg_id = read_u32(&p0, &mut off);
+            assert_eq!(reg_id, WL_REGISTRY_ID);
 
-        let (obj1, op1, p1) = srv_next_msg(server_fd, &mut rx, &mut got_fds);
-        assert_eq!((obj1, op1), (WL_DISPLAY_ID, WL_DISPLAY_SYNC));
-        off = 0;
-        let sync_cb_id = read_u32(&p1, &mut off);
+            let (obj1, op1, p1) = srv_next_msg(server_fd, &mut rx, &mut got_fds);
+            assert_eq!((obj1, op1), (WL_DISPLAY_ID, WL_DISPLAY_SYNC));
+            off = 0;
+            let sync_cb_id = read_u32(&p1, &mut off);
 
-        let mut out = Vec::new();
-        push_global_event(&mut out, 1, b"wl_compositor", 4);
-        push_global_event(&mut out, 2, b"wl_shm", 1);
-        push_global_event(&mut out, 3, b"xdg_wm_base", 1);
-        push_global_event(&mut out, 4, b"wl_seat", 5);
-        push_words(&mut out, sync_cb_id, WL_CALLBACK_EVENT_DONE, &[0]);
-        srv_send_all(server_fd, &out);
+            let mut out = Vec::new();
+            push_global_event(&mut out, 1, b"wl_compositor", 4);
+            push_global_event(&mut out, 2, b"wl_shm", 1);
+            push_global_event(&mut out, 3, b"xdg_wm_base", 1);
+            push_global_event(&mut out, 4, b"wl_seat", 5);
+            push_words(&mut out, sync_cb_id, WL_CALLBACK_EVENT_DONE, &[0]);
+            srv_send_all(server_fd, &out);
 
-        // 2. Expect bindings + surface/xdg/shm creation + initial commit.
-        let mut compositor_id = 0u32;
-        let mut shm_id = 0u32;
-        let mut xdg_wm_base_id = 0u32;
-        let mut seat_id = 0u32;
-        let mut surface_id = 0u32;
-        let mut xdg_surface_id = 0u32;
-        let mut xdg_toplevel_id = 0u32;
-        let mut pool_id = 0u32;
-        let mut buf0_id = 0u32;
-        let mut got_title = false;
+            // 2. Expect bindings + surface/xdg/shm creation + initial commit.
+            let mut compositor_id = 0u32;
+            let mut shm_id = 0u32;
+            let mut xdg_wm_base_id = 0u32;
+            let mut seat_id = 0u32;
+            let mut surface_id = 0u32;
+            let mut xdg_surface_id = 0u32;
+            let mut xdg_toplevel_id = 0u32;
+            let mut pool_id = 0u32;
+            let mut buf0_id = 0u32;
+            let mut got_title = false;
 
-        loop {
-            let (obj, op, payload) = srv_next_msg(server_fd, &mut rx, &mut got_fds);
-            let mut o = 0;
-            if obj == WL_REGISTRY_ID && op == WL_REGISTRY_BIND {
-                let _name = read_u32(&payload, &mut o);
-                let iface = read_str(&payload, &mut o);
-                let _ver = read_u32(&payload, &mut o);
-                let new_id = read_u32(&payload, &mut o);
-                match iface {
-                    b"wl_compositor" => compositor_id = new_id,
-                    b"wl_shm" => shm_id = new_id,
-                    b"xdg_wm_base" => xdg_wm_base_id = new_id,
-                    b"wl_seat" => seat_id = new_id,
-                    other => panic!("unexpected bind {:?}", String::from_utf8_lossy(other)),
+            loop {
+                let (obj, op, payload) = srv_next_msg(server_fd, &mut rx, &mut got_fds);
+                let mut o = 0;
+                if obj == WL_REGISTRY_ID && op == WL_REGISTRY_BIND {
+                    let _name = read_u32(&payload, &mut o);
+                    let iface = read_str(&payload, &mut o);
+                    let _ver = read_u32(&payload, &mut o);
+                    let new_id = read_u32(&payload, &mut o);
+                    match iface {
+                        b"wl_compositor" => compositor_id = new_id,
+                        b"wl_shm" => shm_id = new_id,
+                        b"xdg_wm_base" => xdg_wm_base_id = new_id,
+                        b"wl_seat" => seat_id = new_id,
+                        other => panic!("unexpected bind {:?}", String::from_utf8_lossy(other)),
+                    }
+                } else if obj == compositor_id && op == WL_COMPOSITOR_CREATE_SURFACE {
+                    surface_id = read_u32(&payload, &mut o);
+                } else if obj == xdg_wm_base_id && op == XDG_WM_BASE_GET_XDG_SURFACE {
+                    xdg_surface_id = read_u32(&payload, &mut o);
+                } else if obj == xdg_surface_id && op == XDG_SURFACE_GET_TOPLEVEL {
+                    xdg_toplevel_id = read_u32(&payload, &mut o);
+                } else if obj == xdg_toplevel_id && op == XDG_TOPLEVEL_SET_TITLE {
+                    assert_eq!(read_str(&payload, &mut o), b"zpdf-test");
+                    got_title = true;
+                } else if obj == shm_id && op == WL_SHM_CREATE_POOL {
+                    pool_id = read_u32(&payload, &mut o);
+                    let size = read_i32(&payload, &mut o);
+                    assert_eq!(size, 256 * 256 * 4 * 2);
+                } else if obj == pool_id && op == WL_SHM_POOL_CREATE_BUFFER {
+                    let id = read_u32(&payload, &mut o);
+                    if buf0_id == 0 {
+                        buf0_id = id;
+                    }
+                } else if obj == surface_id && op == WL_SURFACE_COMMIT {
+                    break;
                 }
-            } else if obj == compositor_id && op == WL_COMPOSITOR_CREATE_SURFACE {
-                surface_id = read_u32(&payload, &mut o);
-            } else if obj == xdg_wm_base_id && op == XDG_WM_BASE_GET_XDG_SURFACE {
-                xdg_surface_id = read_u32(&payload, &mut o);
-            } else if obj == xdg_surface_id && op == XDG_SURFACE_GET_TOPLEVEL {
-                xdg_toplevel_id = read_u32(&payload, &mut o);
-            } else if obj == xdg_toplevel_id && op == XDG_TOPLEVEL_SET_TITLE {
-                assert_eq!(read_str(&payload, &mut o), b"zpdf-test");
-                got_title = true;
-            } else if obj == shm_id && op == WL_SHM_CREATE_POOL {
-                pool_id = read_u32(&payload, &mut o);
-                let size = read_i32(&payload, &mut o);
-                assert_eq!(size, 256 * 256 * 4 * 2);
-            } else if obj == pool_id && op == WL_SHM_POOL_CREATE_BUFFER {
-                let id = read_u32(&payload, &mut o);
-                if buf0_id == 0 {
-                    buf0_id = id;
+            }
+
+            assert!(got_title);
+            assert_eq!(got_fds.len(), 1, "expected SCM_RIGHTS shm memfd");
+            let shm_fd_guard = FdGuard(got_fds.pop().unwrap());
+
+            // 3. Send ping, configure, and seat capabilities (keyboard only = 2).
+            out.clear();
+            push_words(&mut out, xdg_wm_base_id, XDG_WM_BASE_EVENT_PING, &[11]);
+            push_words(&mut out, xdg_surface_id, XDG_SURFACE_EVENT_CONFIGURE, &[22]);
+            push_words(&mut out, seat_id, WL_SEAT_EVENT_CAPABILITIES, &[2]);
+            srv_send_all(server_fd, &out);
+
+            // 4. Expect pong, ack_configure, get_keyboard, attach, damage_buffer, commit.
+            let mut got_pong = false;
+            let mut got_ack = false;
+            let mut keyboard_id = 0u32;
+            let mut got_attach = false;
+            let mut got_damage_buffer = false;
+
+            loop {
+                let (obj, op, payload) = srv_next_msg(server_fd, &mut rx, &mut got_fds);
+                let mut o = 0;
+                if obj == xdg_wm_base_id && op == XDG_WM_BASE_PONG {
+                    assert_eq!(read_u32(&payload, &mut o), 11);
+                    got_pong = true;
+                } else if obj == xdg_surface_id && op == XDG_SURFACE_ACK_CONFIGURE {
+                    assert_eq!(read_u32(&payload, &mut o), 22);
+                    got_ack = true;
+                } else if obj == seat_id && op == WL_SEAT_GET_KEYBOARD {
+                    keyboard_id = read_u32(&payload, &mut o);
+                } else if obj == surface_id && op == WL_SURFACE_ATTACH {
+                    assert_eq!(read_u32(&payload, &mut o), buf0_id);
+                    got_attach = true;
+                } else if obj == surface_id && op == WL_SURFACE_DAMAGE_BUFFER {
+                    assert_eq!(read_i32(&payload, &mut o), 0);
+                    assert_eq!(read_i32(&payload, &mut o), 0);
+                    assert_eq!(read_i32(&payload, &mut o), 256);
+                    assert_eq!(read_i32(&payload, &mut o), 256);
+                    got_damage_buffer = true;
+                } else if obj == surface_id && op == WL_SURFACE_COMMIT {
+                    break;
                 }
-            } else if obj == surface_id && op == WL_SURFACE_COMMIT {
+            }
+
+            assert!(got_pong && got_ack && keyboard_id != 0);
+            assert!(got_attach && got_damage_buffer);
+
+            // Verify the SCM_RIGHTS memfd contains rendered non-zero (and non-uniform-white) pixels.
+            let shm_bytes = 256 * 256 * 4 * 2;
+            // SAFETY: `shm_fd_guard.0` is a valid memfd of size `shm_bytes`.
+            let mapped = unsafe { sys::mmap_file_ro(shm_bytes, shm_fd_guard.0) }.expect("mmap shm");
+            // SAFETY: `mapped` covers `shm_bytes` bytes (4-byte aligned, 256*256 u32s in slot 0).
+            let buf0_pixels =
+                unsafe { core::slice::from_raw_parts(mapped.as_ptr().cast::<u32>(), 256 * 256) };
+            let non_zero = buf0_pixels.iter().filter(|&&px| px != 0).count();
+            let colored = buf0_pixels
+                .iter()
+                .filter(|&&px| px != 0 && px != 0xFFFF_FFFF)
+                .count();
+            assert_eq!(non_zero, 256 * 256, "expected full 256x256 XRGB frame");
+            assert!(colored > 1000, "expected rendered PDF pixels in shm memfd");
+            // SAFETY: `mapped` was mapped above and `buf0_pixels` is no longer used.
+            unsafe { sys::munmap_region(mapped, shm_bytes) }.expect("munmap shm");
+
+            // 5. Send buffer.release, keyboard.key(36 = 'j', pressed=1), and xdg_toplevel.close.
+            out.clear();
+            push_words(&mut out, buf0_id, WL_BUFFER_EVENT_RELEASE, &[]);
+            push_words(
+                &mut out,
+                keyboard_id,
+                WL_KEYBOARD_EVENT_KEY,
+                &[1, 50, 36, 1],
+            );
+            push_words(&mut out, xdg_toplevel_id, XDG_TOPLEVEL_EVENT_CLOSE, &[]);
+            srv_send_all(server_fd, &out);
+
+            // Brief bounded wait for client teardown before closing server_fd.
+            // SAFETY: `server_fd` is a valid open socket owned by this thread.
+            let _ = unsafe { sys::poll_fd(server_fd, POLLIN, 200) };
+        });
+
+        let mut win =
+            WaylandWindow::connect_fd(client_fd, 256, 256, "zpdf-test").expect("connect_fd");
+        assert_eq!(win.size(), (256, 256));
+
+        let mmap_file = MmapFile::open(tmp.path()).expect("MmapFile::open");
+        let mut engine = ViewerEngine::from_mmap(mmap_file, 256, 256, false).expect("from_mmap");
+        let stats = engine.composite_frame(win.framebuffer_mut(), 256, 256);
+        assert!(stats.tiles_drawn > 0);
+
+        win.present_dirty(&[[0, 0, 256, 256]])
+            .expect("present_dirty");
+
+        let mut events = Vec::new();
+        for _ in 0..10 {
+            if events.len() >= 2 {
                 break;
             }
+            win.poll_events(200, &mut events).expect("poll_events");
         }
 
-        assert!(got_title);
-        assert_eq!(got_fds.len(), 1, "expected SCM_RIGHTS shm memfd");
-        let shm_fd_guard = FdGuard(got_fds.pop().unwrap());
-
-        // 3. Send ping, configure, and seat capabilities (keyboard only = 2).
-        out.clear();
-        push_words(&mut out, xdg_wm_base_id, XDG_WM_BASE_EVENT_PING, &[11]);
-        push_words(&mut out, xdg_surface_id, XDG_SURFACE_EVENT_CONFIGURE, &[22]);
-        push_words(&mut out, seat_id, WL_SEAT_EVENT_CAPABILITIES, &[2]);
-        srv_send_all(server_fd, &out);
-
-        // 4. Expect pong, ack_configure, get_keyboard, attach, damage_buffer, commit.
-        let mut got_pong = false;
-        let mut got_ack = false;
-        let mut keyboard_id = 0u32;
-        let mut got_attach = false;
-        let mut got_damage_buffer = false;
-
-        loop {
-            let (obj, op, payload) = srv_next_msg(server_fd, &mut rx, &mut got_fds);
-            let mut o = 0;
-            if obj == xdg_wm_base_id && op == XDG_WM_BASE_PONG {
-                assert_eq!(read_u32(&payload, &mut o), 11);
-                got_pong = true;
-            } else if obj == xdg_surface_id && op == XDG_SURFACE_ACK_CONFIGURE {
-                assert_eq!(read_u32(&payload, &mut o), 22);
-                got_ack = true;
-            } else if obj == seat_id && op == WL_SEAT_GET_KEYBOARD {
-                keyboard_id = read_u32(&payload, &mut o);
-            } else if obj == surface_id && op == WL_SURFACE_ATTACH {
-                assert_eq!(read_u32(&payload, &mut o), buf0_id);
-                got_attach = true;
-            } else if obj == surface_id && op == WL_SURFACE_DAMAGE_BUFFER {
-                assert_eq!(read_i32(&payload, &mut o), 0);
-                assert_eq!(read_i32(&payload, &mut o), 0);
-                assert_eq!(read_i32(&payload, &mut o), 256);
-                assert_eq!(read_i32(&payload, &mut o), 256);
-                got_damage_buffer = true;
-            } else if obj == surface_id && op == WL_SURFACE_COMMIT {
-                break;
-            }
-        }
-
-        assert!(got_pong && got_ack && keyboard_id != 0);
-        assert!(got_attach && got_damage_buffer);
-
-        // Verify the SCM_RIGHTS memfd contains rendered non-zero (and non-uniform-white) pixels.
-        let shm_bytes = 256 * 256 * 4 * 2;
-        // SAFETY: `shm_fd_guard.0` is a valid memfd of size `shm_bytes`.
-        let mapped = unsafe { sys::mmap_file_ro(shm_bytes, shm_fd_guard.0) }.expect("mmap shm");
-        // SAFETY: `mapped` covers `shm_bytes` bytes (4-byte aligned, 256*256 u32s in slot 0).
-        let buf0_pixels =
-            unsafe { core::slice::from_raw_parts(mapped.as_ptr().cast::<u32>(), 256 * 256) };
-        let non_zero = buf0_pixels.iter().filter(|&&px| px != 0).count();
-        let colored = buf0_pixels
-            .iter()
-            .filter(|&&px| px != 0 && px != 0xFFFF_FFFF)
-            .count();
-        assert_eq!(non_zero, 256 * 256, "expected full 256x256 XRGB frame");
-        assert!(colored > 1000, "expected rendered PDF pixels in shm memfd");
-        // SAFETY: `mapped` was mapped above and `buf0_pixels` is no longer used.
-        unsafe { sys::munmap_region(mapped, shm_bytes) }.expect("munmap shm");
-
-        // 5. Send buffer.release, keyboard.key(36 = 'j', pressed=1), and xdg_toplevel.close.
-        out.clear();
-        push_words(&mut out, buf0_id, WL_BUFFER_EVENT_RELEASE, &[]);
-        push_words(
-            &mut out,
-            keyboard_id,
-            WL_KEYBOARD_EVENT_KEY,
-            &[1, 50, 36, 1],
+        assert_eq!(
+            events,
+            vec![
+                WindowEvent::KeyDown {
+                    key: Key::Char(b'j'),
+                    mods: Modifiers::default(),
+                },
+                WindowEvent::Close,
+            ]
         );
-        push_words(&mut out, xdg_toplevel_id, XDG_TOPLEVEL_EVENT_CLOSE, &[]);
-        srv_send_all(server_fd, &out);
 
-        // Brief bounded wait for client teardown before closing server_fd.
-        // SAFETY: `server_fd` is a valid open socket owned by this thread.
-        let _ = unsafe { sys::poll_fd(server_fd, POLLIN, 200) };
-    });
-
-    let mut win = WaylandWindow::connect_fd(client_fd, 256, 256, "zpdf-test").expect("connect_fd");
-    assert_eq!(win.size(), (256, 256));
-
-    let mmap_file = MmapFile::open(tmp.path()).expect("MmapFile::open");
-    let mut engine = ViewerEngine::from_mmap(mmap_file, 256, 256, false).expect("from_mmap");
-    let stats = engine.composite_frame(win.framebuffer_mut(), 256, 256);
-    assert!(stats.tiles_drawn > 0);
-
-    win.present_dirty(&[[0, 0, 256, 256]])
-        .expect("present_dirty");
-
-    let mut events = Vec::new();
-    for _ in 0..10 {
-        if events.len() >= 2 {
-            break;
-        }
-        win.poll_events(200, &mut events).expect("poll_events");
+        drop(win);
+        server.join().expect("mock compositor thread panicked");
     }
-
-    assert_eq!(
-        events,
-        vec![
-            WindowEvent::KeyDown {
-                key: Key::Char(b'j'),
-                mods: Modifiers::default(),
-            },
-            WindowEvent::Close,
-        ]
-    );
-
-    drop(win);
-    server.join().expect("mock compositor thread panicked");
-}
+} // mod wayland_mock
 
 // ---------------------------------------------------------------------------
 // Test 3: Continuous Pan 180Hz (< 5.5 ms avg in release) & RSS Check

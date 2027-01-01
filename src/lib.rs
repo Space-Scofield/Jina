@@ -1,4 +1,4 @@
-//! Zero-bloat, data-oriented PDF engine for Linux x86-64.
+//! Zero-bloat, data-oriented PDF engine for Linux x86-64 and macOS (ARM64/x86-64).
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -7,7 +7,10 @@ pub mod display_list;
 pub mod error;
 pub mod font;
 pub mod inflate;
+pub mod jbig2;
 pub mod jpeg;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod mmap;
 pub mod pdf;
 pub mod rasterizer;
@@ -17,8 +20,10 @@ pub mod simd_lexer;
 pub mod spsc;
 pub mod sys;
 pub mod viewer;
+#[cfg(target_os = "linux")]
 pub mod wayland;
 pub mod window;
+#[cfg(target_os = "linux")]
 pub mod x11;
 
 pub use error::PdfError;

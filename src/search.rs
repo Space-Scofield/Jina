@@ -5,6 +5,12 @@
 //! semantics, and `DocumentTextIndex` for cross-page-safe full-document search
 //! with `O(log N)` bounding-box resolution.
 
+#[cfg(target_arch = "aarch64")]
+use core::arch::aarch64::{
+    uint8x16_t, vaddq_u8, vaddv_u8, vandq_u8, vceqq_u8, vcgeq_u8, vcleq_u8, vdupq_n_u8,
+    vget_high_u8, vget_low_u8, vld1q_u8, vmaxvq_u8,
+};
+#[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{
     __m256i, _mm256_add_epi8, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_cmpgt_epi8,
     _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
@@ -267,6 +273,7 @@ pub fn search_bytes_scalar(haystack: &[u8], needle: &[u8], out: &mut Vec<usize>)
 /// # Safety
 ///
 /// The caller must ensure the current CPU supports the `avx2` target feature.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 pub unsafe fn search_bytes_avx2(haystack: &[u8], needle: &[u8], out: &mut Vec<usize>) {
     let m = needle.len();
@@ -342,7 +349,98 @@ pub unsafe fn search_bytes_avx2(haystack: &[u8], needle: &[u8], out: &mut Vec<us
     }
 }
 
-/// Exact substring search dispatching to AVX2 when supported by the CPU.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+#[target_feature(enable = "neon")]
+fn neon_movemask_u8(v: uint8x16_t) -> u16 {
+    const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    // SAFETY: `WEIGHTS` is a static 16-byte array valid for unaligned NEON load.
+    let w = unsafe { vld1q_u8(WEIGHTS.as_ptr()) };
+    let masked = vandq_u8(v, w);
+    let lo = u16::from(vaddv_u8(vget_low_u8(masked)));
+    let hi = u16::from(vaddv_u8(vget_high_u8(masked)));
+    lo | (hi << 8)
+}
+
+/// ARM64 NEON exact substring search using broadcasted first/last-byte comparison (16 B/iter).
+///
+/// # Safety
+///
+/// Caller must ensure the CPU supports the `neon` target feature (baseline on `aarch64`).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub fn search_bytes_neon(haystack: &[u8], needle: &[u8], out: &mut Vec<usize>) {
+    let m = needle.len();
+    let n = haystack.len();
+    if m == 0 || m > n {
+        return;
+    }
+    let ptr = haystack.as_ptr();
+
+    if m == 1 {
+        let target = vdupq_n_u8(needle[0]);
+        let mut p = 0usize;
+        while n - p >= 16 {
+            // SAFETY: `n - p >= 16` ensures 16 bytes at `ptr.add(p)` are in bounds.
+            let chunk = unsafe { vld1q_u8(ptr.add(p)) };
+            let eq = vceqq_u8(chunk, target);
+            if vmaxvq_u8(eq) != 0 {
+                let mut mask = neon_movemask_u8(eq);
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    out.push(p + bit);
+                    mask &= mask - 1;
+                }
+            }
+            p += 16;
+        }
+        while p < n {
+            if haystack[p] == needle[0] {
+                out.push(p);
+            }
+            p += 1;
+        }
+        return;
+    }
+
+    let first = vdupq_n_u8(needle[0]);
+    let last = vdupq_n_u8(needle[m - 1]);
+    let mid = &needle[1..m - 1];
+    let limit = n - m + 1;
+    let mut p = 0usize;
+
+    while limit - p >= 16 {
+        // SAFETY: `limit - p >= 16` implies `p + 16 <= n` and `p + m - 1 + 16 <= n`.
+        let v_first = unsafe { vld1q_u8(ptr.add(p)) };
+        // SAFETY: See bounds proof above.
+        let v_last = unsafe { vld1q_u8(ptr.add(p + m - 1)) };
+        let eq = vandq_u8(vceqq_u8(v_first, first), vceqq_u8(v_last, last));
+        if vmaxvq_u8(eq) != 0 {
+            let mut mask = neon_movemask_u8(eq);
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                let cand = p + bit;
+                if haystack[cand + 1..cand + m - 1] == *mid {
+                    out.push(cand);
+                }
+                mask &= mask - 1;
+            }
+        }
+        p += 16;
+    }
+
+    while p < limit {
+        if haystack[p] == needle[0]
+            && haystack[p + m - 1] == needle[m - 1]
+            && haystack[p + 1..p + m - 1] == *mid
+        {
+            out.push(p);
+        }
+        p += 1;
+    }
+}
+
+/// Exact substring search dispatching to AVX2 (`x86_64`) or NEON (`aarch64`).
 #[inline]
 pub fn search_bytes(haystack: &[u8], needle: &[u8], out: &mut Vec<usize>) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -359,7 +457,12 @@ pub fn search_bytes(haystack: &[u8], needle: &[u8], out: &mut Vec<usize>) {
             search_bytes_scalar(haystack, needle, out);
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is mandatory baseline ISA on `aarch64`.
+    unsafe {
+        search_bytes_neon(haystack, needle, out);
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     search_bytes_scalar(haystack, needle, out);
 }
 
@@ -398,6 +501,7 @@ pub fn search_bytes_ascii_case_insensitive_scalar(
 
 /// Branchless AVX2 ASCII uppercase-to-lowercase folding (`'A'..='Z'` -> `'a'..='z'`),
 /// leaving all other bytes (including non-ASCII UTF-8 bytes `>= 0x80`) untouched.
+#[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn fold_ascii_lower_avx2(v: __m256i) -> __m256i {
@@ -418,6 +522,7 @@ unsafe fn fold_ascii_lower_avx2(v: __m256i) -> __m256i {
 /// # Safety
 ///
 /// The caller must ensure the current CPU supports the `avx2` target feature.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 pub unsafe fn search_bytes_ascii_case_insensitive_avx2(
     haystack: &[u8],
@@ -505,7 +610,105 @@ pub unsafe fn search_bytes_ascii_case_insensitive_avx2(
     }
 }
 
-/// ASCII case-insensitive substring search dispatching to AVX2 when supported.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+#[target_feature(enable = "neon")]
+fn fold_ascii_lower_neon(v: uint8x16_t) -> uint8x16_t {
+    let lo = vdupq_n_u8(b'A');
+    let hi = vdupq_n_u8(b'Z');
+    let case_bit = vdupq_n_u8(0x20);
+    let is_upper = vandq_u8(vcgeq_u8(v, lo), vcleq_u8(v, hi));
+    vaddq_u8(v, vandq_u8(is_upper, case_bit))
+}
+
+/// ARM64 NEON ASCII case-insensitive substring search using branchless folding (16 B/iter).
+///
+/// # Safety
+///
+/// Caller must ensure the CPU supports the `neon` target feature (baseline on `aarch64`).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub fn search_bytes_ascii_case_insensitive_neon(
+    haystack: &[u8],
+    needle: &[u8],
+    out: &mut Vec<usize>,
+) {
+    let m = needle.len();
+    let n = haystack.len();
+    if m == 0 || m > n {
+        return;
+    }
+    let ptr = haystack.as_ptr();
+    let first_lower = needle[0].to_ascii_lowercase();
+
+    if m == 1 {
+        let target = vdupq_n_u8(first_lower);
+        let mut p = 0usize;
+        while n - p >= 16 {
+            // SAFETY: `n - p >= 16` ensures 16 bytes at `ptr.add(p)` are in bounds.
+            let chunk = unsafe { vld1q_u8(ptr.add(p)) };
+            let eq = vceqq_u8(fold_ascii_lower_neon(chunk), target);
+            if vmaxvq_u8(eq) != 0 {
+                let mut mask = neon_movemask_u8(eq);
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    out.push(p + bit);
+                    mask &= mask - 1;
+                }
+            }
+            p += 16;
+        }
+        while p < n {
+            if haystack[p].to_ascii_lowercase() == first_lower {
+                out.push(p);
+            }
+            p += 1;
+        }
+        return;
+    }
+
+    let last_lower = needle[m - 1].to_ascii_lowercase();
+    let first = vdupq_n_u8(first_lower);
+    let last = vdupq_n_u8(last_lower);
+    let mid = &needle[1..m - 1];
+    let limit = n - m + 1;
+    let mut p = 0usize;
+
+    while limit - p >= 16 {
+        // SAFETY: `limit - p >= 16` implies `p + 16 <= n` and `p + m - 1 + 16 <= n`.
+        let v_first = unsafe { vld1q_u8(ptr.add(p)) };
+        // SAFETY: See bounds proof above.
+        let v_last = unsafe { vld1q_u8(ptr.add(p + m - 1)) };
+        let eq = vandq_u8(
+            vceqq_u8(fold_ascii_lower_neon(v_first), first),
+            vceqq_u8(fold_ascii_lower_neon(v_last), last),
+        );
+        if vmaxvq_u8(eq) != 0 {
+            let mut mask = neon_movemask_u8(eq);
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                let cand = p + bit;
+                if haystack[cand + 1..cand + m - 1].eq_ignore_ascii_case(mid) {
+                    out.push(cand);
+                }
+                mask &= mask - 1;
+            }
+        }
+        p += 16;
+    }
+
+    while p < limit {
+        if haystack[p].to_ascii_lowercase() == first_lower
+            && haystack[p + m - 1].to_ascii_lowercase() == last_lower
+            && haystack[p + 1..p + m - 1].eq_ignore_ascii_case(mid)
+        {
+            out.push(p);
+        }
+        p += 1;
+    }
+}
+
+/// ASCII case-insensitive substring search dispatching to AVX2 (`x86_64`) or NEON (`aarch64`).
 #[inline]
 pub fn search_bytes_ascii_case_insensitive(haystack: &[u8], needle: &[u8], out: &mut Vec<usize>) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -522,7 +725,12 @@ pub fn search_bytes_ascii_case_insensitive(haystack: &[u8], needle: &[u8], out: 
             search_bytes_ascii_case_insensitive_scalar(haystack, needle, out);
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is mandatory baseline ISA on `aarch64`.
+    unsafe {
+        search_bytes_ascii_case_insensitive_neon(haystack, needle, out);
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     search_bytes_ascii_case_insensitive_scalar(haystack, needle, out);
 }
 
@@ -862,6 +1070,7 @@ mod tests {
     #[test]
     fn avx2_vs_scalar_differential_exact() {
         let needle_lens = [0usize, 1, 2, 3, 7, 16, 31, 32, 33, 64];
+        #[cfg(target_arch = "x86_64")]
         let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
 
         for &nlen in &needle_lens {
@@ -887,6 +1096,7 @@ mod tests {
                         "dispatch mismatch nlen={nlen} offset={offset} tail={extra_tail}"
                     );
 
+                    #[cfg(target_arch = "x86_64")]
                     if has_avx2 {
                         let mut actual_avx2 = Vec::new();
                         // SAFETY: `has_avx2` verified AVX2 support at runtime.
@@ -917,6 +1127,7 @@ mod tests {
                 ],
             ),
         ];
+        #[cfg(target_arch = "x86_64")]
         let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
 
         for &(hay, needle, expected) in cases {
@@ -932,6 +1143,7 @@ mod tests {
             search_bytes_ascii_case_insensitive(hay, needle, &mut ci);
             assert_eq!(ci.as_slice(), expected);
 
+            #[cfg(target_arch = "x86_64")]
             if has_avx2 {
                 let mut a = Vec::new();
                 // SAFETY: `has_avx2` verified AVX2 support at runtime.
@@ -943,6 +1155,7 @@ mod tests {
 
     #[test]
     fn avx2_vs_scalar_differential_ascii_case_insensitive() {
+        #[cfg(target_arch = "x86_64")]
         let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
         let needle_lens = [0usize, 1, 2, 3, 7, 16, 31, 32, 33, 64];
 
@@ -988,6 +1201,7 @@ mod tests {
                 search_bytes_ascii_case_insensitive(&haystack, &needle, &mut actual);
                 assert_eq!(actual, expected);
 
+                #[cfg(target_arch = "x86_64")]
                 if has_avx2 {
                     let mut avx2_out = Vec::new();
                     // SAFETY: `has_avx2` verified AVX2 support at runtime.
