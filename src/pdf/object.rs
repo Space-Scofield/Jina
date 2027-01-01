@@ -270,6 +270,7 @@ fn parse_filter_name(name: &[u8]) -> Result<StreamFilter, PdfError> {
         b"RunLengthDecode" | b"RL" => Ok(StreamFilter::RunLengthDecode),
         b"CCITTFaxDecode" | b"CCF" => Ok(StreamFilter::CcittFaxDecode),
         b"DCTDecode" | b"DCT" => Ok(StreamFilter::DctDecode),
+        b"JBIG2Decode" => Ok(StreamFilter::Jbig2Decode),
         _ => Err(PdfError::UnsupportedFilter),
     }
 }
@@ -1133,6 +1134,8 @@ impl<'d> PdfDoc<'d> {
             _ => return Err(PdfError::InvalidObject),
         }
 
+        let mut dp_dicts: [Option<(&[DictEntry<'_>], &[u8])>; MAX_FILTER_CHAIN] =
+            [None; MAX_FILTER_CHAIN];
         if let Some(dp_raw) = PdfObj::dict_get_raw(stream.dict, backing, b"DecodeParms") {
             let dp_res = self.follow_refs(dp_raw, backing, arena, depth)?;
             match dp_res.obj {
@@ -1141,6 +1144,7 @@ impl<'d> PdfDoc<'d> {
                     if is_array_filter && chain_len != 1 {
                         return Err(PdfError::InvalidObject);
                     }
+                    dp_dicts[0] = Some((entries, dp_res.backing));
                     chain[0].1 =
                         self.parse_decode_parms(chain[0].0, entries, dp_res.backing, arena, depth)?;
                 }
@@ -1153,6 +1157,7 @@ impl<'d> PdfDoc<'d> {
                         match elem_res.obj {
                             PdfObj::Null => {}
                             PdfObj::Dict(entries) => {
+                                dp_dicts[i] = Some((entries, elem_res.backing));
                                 chain[i].1 = self.parse_decode_parms(
                                     chain[i].0,
                                     entries,
@@ -1169,7 +1174,80 @@ impl<'d> PdfDoc<'d> {
             }
         }
 
+        if chain[..chain_len]
+            .iter()
+            .any(|&(f, _)| f == StreamFilter::Jbig2Decode)
+        {
+            let mut cur = raw.into_owned();
+            for i in 0..chain_len {
+                if chain[i].0 == StreamFilter::Jbig2Decode {
+                    let globals = if let Some((entries, g_back)) = dp_dicts[i]
+                        && let Some(g_raw) = PdfObj::dict_get_raw(entries, g_back, b"JBIG2Globals")
+                    {
+                        let g_res = self.follow_refs(g_raw, g_back, arena, depth)?;
+                        match g_res.obj {
+                            PdfObj::Null => Vec::new(),
+                            PdfObj::Stream(g_stm) => {
+                                if depth + 1 > MAX_OBJ_DEPTH {
+                                    return Err(PdfError::RecursionLimitExceeded);
+                                }
+                                if Self::stream_uses_jbig2(
+                                    self,
+                                    g_stm,
+                                    g_res.backing,
+                                    arena,
+                                    depth + 1,
+                                )? {
+                                    return Err(PdfError::RecursionLimitExceeded);
+                                }
+                                self.decode_stream_inner(
+                                    g_stm,
+                                    g_res.backing,
+                                    arena,
+                                    max_output,
+                                    depth + 1,
+                                )?
+                            }
+                            _ => return Err(PdfError::InvalidObject),
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    cur = crate::jbig2::decode_jbig2(&globals, &cur, max_output)?;
+                } else {
+                    cur = inflate::decode_filter_chain(&chain[i..i + 1], &cur, max_output)?;
+                }
+            }
+            return Ok(cur);
+        }
+
         inflate::decode_filter_chain(&chain[..chain_len], raw.as_ref(), max_output)
+    }
+
+    fn stream_uses_jbig2(
+        &self,
+        stream: PdfStream<'_>,
+        backing: &[u8],
+        arena: &PageArena,
+        depth: u32,
+    ) -> Result<bool, PdfError> {
+        let Some(filter_raw) = PdfObj::dict_get_raw(stream.dict, backing, b"Filter") else {
+            return Ok(false);
+        };
+        let filter_res = self.follow_refs(filter_raw, backing, arena, depth)?;
+        match filter_res.obj {
+            PdfObj::Name(sp) => Ok(sp.as_bytes(filter_res.backing) == Some(b"JBIG2Decode")),
+            PdfObj::Array(arr) => {
+                for &elem in arr {
+                    let er = self.follow_refs(elem, filter_res.backing, arena, depth)?;
+                    if er.obj.as_name(er.backing) == Some(b"JBIG2Decode") {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
     }
 
     #[inline(never)]
@@ -1290,7 +1368,8 @@ impl<'d> PdfDoc<'d> {
             StreamFilter::AsciiHexDecode
             | StreamFilter::Ascii85Decode
             | StreamFilter::RunLengthDecode
-            | StreamFilter::DctDecode => Ok(FilterDecodeParms::None),
+            | StreamFilter::DctDecode
+            | StreamFilter::Jbig2Decode => Ok(FilterDecodeParms::None),
         }
     }
 

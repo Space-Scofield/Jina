@@ -1,7 +1,11 @@
-//! Backend-agnostic window input event types and native Wayland/X11 wrapper for `zpdf`.
+//! Backend-agnostic window input event types and native Wayland/X11/Cocoa wrapper for `zpdf`.
 
 use crate::PdfError;
+#[cfg(target_os = "macos")]
+use crate::macos::MacosWindow;
+#[cfg(target_os = "linux")]
 use crate::wayland::WaylandWindow;
+#[cfg(target_os = "linux")]
 use crate::x11::X11Window;
 
 /// Active keyboard modifier state.
@@ -32,6 +36,7 @@ pub enum Key {
 }
 
 /// Maps a Linux evdev keycode and active `shift` state to a logical [`Key`].
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn evdev_to_key(code: u32, shift: bool) -> Option<Key> {
     const ROW_QWERTY: &[u8; 10] = b"qwertyuiop";
     const ROW_ASDF: &[u8; 9] = b"asdfghjkl";
@@ -89,26 +94,41 @@ pub enum WindowEvent {
     Close,
 }
 
-/// Concrete native Linux window backend (Wayland with raw X11 fallback; zero vtables).
+/// Concrete native window backend (Wayland/X11 on Linux, Cocoa on macOS; zero vtables).
 pub enum NativeWindow {
+    #[cfg(target_os = "linux")]
     Wayland(WaylandWindow),
+    #[cfg(target_os = "linux")]
     X11(X11Window),
+    #[cfg(target_os = "macos")]
+    Macos(MacosWindow),
 }
 
 impl NativeWindow {
-    /// Opens a native window of `width x height`, preferring Wayland and falling back to X11.
+    /// Opens a native window of `width x height`.
     pub fn open(width: u32, height: u32, title: &str) -> Result<Self, PdfError> {
-        WaylandWindow::connect(width, height, title)
-            .map(Self::Wayland)
-            .or_else(|_| X11Window::connect(width, height, title).map(Self::X11))
+        #[cfg(target_os = "linux")]
+        {
+            WaylandWindow::connect(width, height, title)
+                .map(Self::Wayland)
+                .or_else(|_| X11Window::connect(width, height, title).map(Self::X11))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            MacosWindow::connect(width, height, title).map(Self::Macos)
+        }
     }
 
     /// Returns the current `(width, height)` of the window in pixels.
     #[inline]
     pub fn size(&self) -> (u32, u32) {
         match self {
+            #[cfg(target_os = "linux")]
             Self::Wayland(w) => w.size(),
+            #[cfg(target_os = "linux")]
             Self::X11(w) => w.size(),
+            #[cfg(target_os = "macos")]
+            Self::Macos(w) => w.size(),
         }
     }
 
@@ -116,8 +136,12 @@ impl NativeWindow {
     #[inline]
     pub fn framebuffer_mut(&mut self) -> &mut [u32] {
         match self {
+            #[cfg(target_os = "linux")]
             Self::Wayland(w) => w.framebuffer_mut(),
+            #[cfg(target_os = "linux")]
             Self::X11(w) => w.framebuffer_mut(),
+            #[cfg(target_os = "macos")]
+            Self::Macos(w) => w.framebuffer_mut(),
         }
     }
 
@@ -125,12 +149,16 @@ impl NativeWindow {
     #[inline]
     pub fn present_dirty(&mut self, dirty_rects: &[[i32; 4]]) -> Result<(), PdfError> {
         match self {
+            #[cfg(target_os = "linux")]
             Self::Wayland(w) => w.present_dirty(dirty_rects),
+            #[cfg(target_os = "linux")]
             Self::X11(w) => w.present_dirty(dirty_rects),
+            #[cfg(target_os = "macos")]
+            Self::Macos(w) => w.present_dirty(dirty_rects),
         }
     }
 
-    /// Polls the display socket up to `timeout_ms` and appends decoded events to `out`.
+    /// Polls the display connection up to `timeout_ms` and appends decoded events to `out`.
     #[inline]
     pub fn poll_events(
         &mut self,
@@ -138,17 +166,25 @@ impl NativeWindow {
         out: &mut Vec<WindowEvent>,
     ) -> Result<(), PdfError> {
         match self {
+            #[cfg(target_os = "linux")]
             Self::Wayland(w) => w.poll_events(timeout_ms, out),
+            #[cfg(target_os = "linux")]
             Self::X11(w) => w.poll_events(timeout_ms, out),
+            #[cfg(target_os = "macos")]
+            Self::Macos(w) => w.poll_events(timeout_ms, out),
         }
     }
 
-    /// Returns `"wayland"` or `"x11"` identifying the active native backend.
+    /// Returns `"wayland"`, `"x11"`, or `"cocoa"` identifying the active native backend.
     #[inline]
     pub fn backend_name(&self) -> &'static str {
         match self {
+            #[cfg(target_os = "linux")]
             Self::Wayland(_) => "wayland",
+            #[cfg(target_os = "linux")]
             Self::X11(_) => "x11",
+            #[cfg(target_os = "macos")]
+            Self::Macos(_) => "cocoa",
         }
     }
 }

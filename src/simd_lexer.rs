@@ -1,8 +1,14 @@
-//! Step 2: AVX2 SIMD PDF lexer and branchless ASCII number parser.
+//! Step 2: AVX2 (`x86_64`) / NEON (`aarch64`) SIMD PDF lexer and branchless ASCII number parser.
 //!
-//! Zero-copy, zero-allocation PDF tokenizer targeting 32 bytes/cycle scanning
-//! on x86-64 AVX2 with scalar fallback and differential test coverage.
+//! Zero-copy, zero-allocation PDF tokenizer targeting 32 bytes/cycle on AVX2 and 16 bytes/cycle
+//! on ARM64 NEON with scalar fallback and differential test coverage.
 
+#[cfg(target_arch = "aarch64")]
+use core::arch::aarch64::{
+    uint8x16_t, vaddv_u8, vandq_u8, vceqq_u8, vdupq_n_u8, vget_high_u8, vget_low_u8, vld1q_u8,
+    vmaxvq_u8, vminvq_u8, vorrq_u8, vqtbl1q_u8, vshrq_n_u8, vtstq_u8,
+};
+#[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{
     __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
     _mm256_or_si256, _mm256_set1_epi8, _mm256_setr_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8,
@@ -11,22 +17,45 @@ use core::arch::x86_64::{
 
 use crate::{PdfError, Span};
 
-/// Runtime-detected x86-64 ISA extensions used by `zpdf`.
+/// Runtime-detected ISA extensions used by `zpdf`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuFeatures {
     pub avx2: bool,
     pub avx512f: bool,
     pub bmi2: bool,
+    pub neon: bool,
 }
 
 impl CpuFeatures {
     /// Detects supported CPU features at runtime.
     #[inline]
     pub fn detect() -> Self {
-        Self {
-            avx2: std::arch::is_x86_feature_detected!("avx2"),
-            avx512f: std::arch::is_x86_feature_detected!("avx512f"),
-            bmi2: std::arch::is_x86_feature_detected!("bmi2"),
+        #[cfg(target_arch = "x86_64")]
+        {
+            Self {
+                avx2: std::arch::is_x86_feature_detected!("avx2"),
+                avx512f: std::arch::is_x86_feature_detected!("avx512f"),
+                bmi2: std::arch::is_x86_feature_detected!("bmi2"),
+                neon: false,
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            Self {
+                avx2: false,
+                avx512f: false,
+                bmi2: false,
+                neon: true,
+            }
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            Self {
+                avx2: false,
+                avx512f: false,
+                bmi2: false,
+                neon: false,
+            }
         }
     }
 }
@@ -90,6 +119,7 @@ pub fn skip_ws_scalar(data: &[u8], pos: usize) -> usize {
 /// # Safety
 ///
 /// The caller must ensure the current CPU supports the `avx2` target feature.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 pub unsafe fn skip_ws_avx2(data: &[u8], pos: usize) -> usize {
     let mut p = pos.min(data.len());
@@ -133,7 +163,57 @@ pub unsafe fn skip_ws_avx2(data: &[u8], pos: usize) -> usize {
     skip_ws_scalar(data, p)
 }
 
-/// Skips contiguous PDF whitespace bytes starting at `pos` using AVX2 dispatch.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+#[target_feature(enable = "neon")]
+fn neon_movemask_u8(v: uint8x16_t) -> u16 {
+    const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    // SAFETY: `WEIGHTS` is a static 16-byte array valid for NEON load.
+    let w = unsafe { vld1q_u8(WEIGHTS.as_ptr()) };
+    let masked = vandq_u8(v, w);
+    let lo = u16::from(vaddv_u8(vget_low_u8(masked)));
+    let hi = u16::from(vaddv_u8(vget_high_u8(masked)));
+    lo | (hi << 8)
+}
+
+/// ARM64 NEON 16-byte-wide scanner skipping contiguous PDF whitespace bytes starting at `pos`.
+///
+/// # Safety
+///
+/// Caller must ensure the CPU supports the `neon` target feature (baseline on `aarch64`).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub fn skip_ws_neon(data: &[u8], pos: usize) -> usize {
+    let mut p = pos.min(data.len());
+    let len = data.len();
+
+    if len - p >= 16 {
+        let ws_00 = vdupq_n_u8(0x00);
+        let ws_09 = vdupq_n_u8(0x09);
+        let ws_0a = vdupq_n_u8(0x0A);
+        let ws_0c = vdupq_n_u8(0x0C);
+        let ws_0d = vdupq_n_u8(0x0D);
+        let ws_20 = vdupq_n_u8(0x20);
+
+        while len - p >= 16 {
+            // SAFETY: `len - p >= 16` ensures 16 bytes at `data.as_ptr().add(p)` are in bounds.
+            let chunk = unsafe { vld1q_u8(data.as_ptr().add(p)) };
+            let ab = vorrq_u8(vceqq_u8(chunk, ws_00), vceqq_u8(chunk, ws_09));
+            let cd = vorrq_u8(vceqq_u8(chunk, ws_0a), vceqq_u8(chunk, ws_0c));
+            let ef = vorrq_u8(vceqq_u8(chunk, ws_0d), vceqq_u8(chunk, ws_20));
+            let is_ws = vorrq_u8(vorrq_u8(ab, cd), ef);
+            if vminvq_u8(is_ws) == 0 {
+                let non_ws = !neon_movemask_u8(is_ws);
+                return p + non_ws.trailing_zeros() as usize;
+            }
+            p += 16;
+        }
+    }
+
+    skip_ws_scalar(data, p)
+}
+
+/// Skips contiguous PDF whitespace bytes starting at `pos` using SIMD dispatch.
 #[inline]
 pub fn skip_ws(data: &[u8], pos: usize) -> usize {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -141,7 +221,7 @@ pub fn skip_ws(data: &[u8], pos: usize) -> usize {
         // SAFETY: `target_feature = "avx2"` is enabled statically at compile time.
         unsafe { skip_ws_avx2(data, pos) }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: `is_x86_feature_detected!("avx2")` verified AVX2 support at runtime.
@@ -149,6 +229,15 @@ pub fn skip_ws(data: &[u8], pos: usize) -> usize {
         } else {
             skip_ws_scalar(data, pos)
         }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory baseline ISA on `aarch64`.
+        unsafe { skip_ws_neon(data, pos) }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        skip_ws_scalar(data, pos)
     }
 }
 
@@ -167,6 +256,7 @@ pub fn find_ws_or_delim_scalar(data: &[u8], pos: usize) -> usize {
 /// # Safety
 ///
 /// The caller must ensure the current CPU supports the `avx2` target feature.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 pub unsafe fn find_ws_or_delim_avx2(data: &[u8], pos: usize) -> usize {
     let mut p = pos.min(data.len());
@@ -210,7 +300,46 @@ pub unsafe fn find_ws_or_delim_avx2(data: &[u8], pos: usize) -> usize {
     find_ws_or_delim_scalar(data, p)
 }
 
-/// Finds the first PDF whitespace or delimiter byte at or after `pos` using AVX2 dispatch.
+/// ARM64 NEON 16-byte-wide nibble-LUT scanner finding the first PDF whitespace or delimiter byte.
+///
+/// # Safety
+///
+/// Caller must ensure the CPU supports the `neon` target feature (baseline on `aarch64`).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub fn find_ws_or_delim_neon(data: &[u8], pos: usize) -> usize {
+    let mut p = pos.min(data.len());
+    let len = data.len();
+
+    if len - p >= 16 {
+        const HI_LUT: [u8; 16] = [
+            0x01, 0, 0x02, 0x04, 0, 0x08, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        const LO_LUT: [u8; 16] = [
+            0x03, 0, 0, 0, 0, 0x02, 0, 0, 0x02, 0x03, 0x01, 0x18, 0x05, 0x19, 0x04, 0x02,
+        ];
+        // SAFETY: `HI_LUT` and `LO_LUT` are static 16-byte arrays valid for NEON loads.
+        let (hi_lut, lo_lut) = unsafe { (vld1q_u8(HI_LUT.as_ptr()), vld1q_u8(LO_LUT.as_ptr())) };
+        let mask_0f = vdupq_n_u8(0x0F);
+
+        while len - p >= 16 {
+            // SAFETY: `len - p >= 16` ensures 16 bytes at `data.as_ptr().add(p)` are in bounds.
+            let v = unsafe { vld1q_u8(data.as_ptr().add(p)) };
+            let lo = vandq_u8(v, mask_0f);
+            let hi = vshrq_n_u8::<4>(v);
+            let hit = vandq_u8(vqtbl1q_u8(hi_lut, hi), vqtbl1q_u8(lo_lut, lo));
+            if vmaxvq_u8(hit) != 0 {
+                let is_hit = vtstq_u8(hit, hit);
+                return p + neon_movemask_u8(is_hit).trailing_zeros() as usize;
+            }
+            p += 16;
+        }
+    }
+
+    find_ws_or_delim_scalar(data, p)
+}
+
+/// Finds the first PDF whitespace or delimiter byte at or after `pos` using SIMD dispatch.
 #[inline]
 pub fn find_ws_or_delim(data: &[u8], pos: usize) -> usize {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -218,7 +347,7 @@ pub fn find_ws_or_delim(data: &[u8], pos: usize) -> usize {
         // SAFETY: `target_feature = "avx2"` is enabled statically at compile time.
         unsafe { find_ws_or_delim_avx2(data, pos) }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: `is_x86_feature_detected!("avx2")` verified AVX2 support at runtime.
@@ -226,6 +355,15 @@ pub fn find_ws_or_delim(data: &[u8], pos: usize) -> usize {
         } else {
             find_ws_or_delim_scalar(data, pos)
         }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory baseline ISA on `aarch64`.
+        unsafe { find_ws_or_delim_neon(data, pos) }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        find_ws_or_delim_scalar(data, pos)
     }
 }
 
@@ -245,6 +383,7 @@ fn find_eol_scalar(data: &[u8], pos: usize) -> usize {
 /// # Safety
 ///
 /// The caller must ensure the current CPU supports the `avx2` target feature.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn find_eol_avx2(data: &[u8], pos: usize) -> usize {
     let mut p = pos.min(data.len());
@@ -271,6 +410,27 @@ unsafe fn find_eol_avx2(data: &[u8], pos: usize) -> usize {
     find_eol_scalar(data, p)
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+fn find_eol_neon(data: &[u8], pos: usize) -> usize {
+    let mut p = pos.min(data.len());
+    let len = data.len();
+    if len - p >= 16 {
+        let lf = vdupq_n_u8(b'\n');
+        let cr = vdupq_n_u8(b'\r');
+        while len - p >= 16 {
+            // SAFETY: `len - p >= 16` ensures 16 bytes at `data.as_ptr().add(p)` are in bounds.
+            let v = unsafe { vld1q_u8(data.as_ptr().add(p)) };
+            let hit = vorrq_u8(vceqq_u8(v, lf), vceqq_u8(v, cr));
+            if vmaxvq_u8(hit) != 0 {
+                return p + neon_movemask_u8(hit).trailing_zeros() as usize;
+            }
+            p += 16;
+        }
+    }
+    find_eol_scalar(data, p)
+}
+
 #[inline]
 fn find_lit_special_scalar(data: &[u8], pos: usize) -> usize {
     let mut p = pos.min(data.len());
@@ -287,6 +447,7 @@ fn find_lit_special_scalar(data: &[u8], pos: usize) -> usize {
 /// # Safety
 ///
 /// The caller must ensure the current CPU supports the `avx2` target feature.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn find_lit_special_avx2(data: &[u8], pos: usize) -> usize {
     let mut p = pos.min(data.len());
@@ -317,6 +478,31 @@ unsafe fn find_lit_special_avx2(data: &[u8], pos: usize) -> usize {
     find_lit_special_scalar(data, p)
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+fn find_lit_special_neon(data: &[u8], pos: usize) -> usize {
+    let mut p = pos.min(data.len());
+    let len = data.len();
+    if len - p >= 16 {
+        let lparen = vdupq_n_u8(b'(');
+        let rparen = vdupq_n_u8(b')');
+        let bslash = vdupq_n_u8(b'\\');
+        while len - p >= 16 {
+            // SAFETY: `len - p >= 16` ensures 16 bytes at `data.as_ptr().add(p)` are in bounds.
+            let v = unsafe { vld1q_u8(data.as_ptr().add(p)) };
+            let hit = vorrq_u8(
+                vorrq_u8(vceqq_u8(v, lparen), vceqq_u8(v, rparen)),
+                vceqq_u8(v, bslash),
+            );
+            if vmaxvq_u8(hit) != 0 {
+                return p + neon_movemask_u8(hit).trailing_zeros() as usize;
+            }
+            p += 16;
+        }
+    }
+    find_lit_special_scalar(data, p)
+}
+
 #[inline]
 fn find_byte_scalar(data: &[u8], pos: usize, needle: u8) -> usize {
     let mut p = pos.min(data.len());
@@ -329,6 +515,7 @@ fn find_byte_scalar(data: &[u8], pos: usize, needle: u8) -> usize {
 /// # Safety
 ///
 /// The caller must ensure the current CPU supports the `avx2` target feature.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn find_byte_avx2(data: &[u8], pos: usize, needle: u8) -> usize {
     let mut p = pos.min(data.len());
@@ -351,6 +538,26 @@ unsafe fn find_byte_avx2(data: &[u8], pos: usize, needle: u8) -> usize {
         }
     }
 
+    find_byte_scalar(data, p, needle)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+fn find_byte_neon(data: &[u8], pos: usize, needle: u8) -> usize {
+    let mut p = pos.min(data.len());
+    let len = data.len();
+    if len - p >= 16 {
+        let target = vdupq_n_u8(needle);
+        while len - p >= 16 {
+            // SAFETY: `len - p >= 16` ensures 16 bytes at `data.as_ptr().add(p)` are in bounds.
+            let v = unsafe { vld1q_u8(data.as_ptr().add(p)) };
+            let hit = vceqq_u8(v, target);
+            if vmaxvq_u8(hit) != 0 {
+                return p + neon_movemask_u8(hit).trailing_zeros() as usize;
+            }
+            p += 16;
+        }
+    }
     find_byte_scalar(data, p, needle)
 }
 
@@ -555,12 +762,12 @@ pub enum Token {
     Keyword(Span),
 }
 
-/// Zero-copy, zero-allocation PDF lexer with runtime AVX2 acceleration.
+/// Zero-copy, zero-allocation PDF lexer with runtime SIMD acceleration.
 #[derive(Debug, Clone, Copy)]
 pub struct SimdLexer<'a> {
     data: &'a [u8],
     pos: usize,
-    use_avx2: bool,
+    use_simd: bool,
 }
 
 impl<'a> SimdLexer<'a> {
@@ -570,17 +777,24 @@ impl<'a> SimdLexer<'a> {
         Self::new_at(data, 0)
     }
 
-    /// Creates a new lexer starting at `pos` using compile-time or runtime AVX2 detection.
+    /// Creates a new lexer starting at `pos` using compile-time or runtime SIMD detection.
     #[inline]
     pub fn new_at(data: &'a [u8], pos: usize) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        let use_simd = if cfg!(target_feature = "avx2") {
+            true
+        } else {
+            std::arch::is_x86_feature_detected!("avx2")
+        };
+        #[cfg(target_arch = "aarch64")]
+        let use_simd = true;
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let use_simd = false;
+
         Self {
             data,
             pos: pos.min(data.len()),
-            use_avx2: if cfg!(target_feature = "avx2") {
-                true
-            } else {
-                std::arch::is_x86_feature_detected!("avx2")
-            },
+            use_simd,
         }
     }
 
@@ -590,7 +804,7 @@ impl<'a> SimdLexer<'a> {
         Self {
             data,
             pos: pos.min(data.len()),
-            use_avx2: false,
+            use_simd: false,
         }
     }
 
@@ -630,19 +844,24 @@ impl<'a> SimdLexer<'a> {
             return p;
         }
         p += 1;
-        if self.use_avx2 && self.data.len() - p >= 32 {
-            // SAFETY: `self.use_avx2` is private and only set when AVX2 is enabled via
+        #[cfg(target_arch = "x86_64")]
+        if self.use_simd && self.data.len() - p >= 32 {
+            // SAFETY: `self.use_simd` is private and only set when AVX2 is enabled via
             // `target_feature` or `std::arch::is_x86_feature_detected!("avx2")`.
-            unsafe { skip_ws_avx2(self.data, p) }
-        } else {
-            skip_ws_scalar(self.data, p)
+            return unsafe { skip_ws_avx2(self.data, p) };
         }
+        #[cfg(target_arch = "aarch64")]
+        if self.use_simd && self.data.len() - p >= 16 {
+            // SAFETY: NEON is mandatory baseline ISA on `aarch64`.
+            return unsafe { skip_ws_neon(self.data, p) };
+        }
+        skip_ws_scalar(self.data, p)
     }
 
     #[inline]
     fn find_ws_or_delim_at(&self, pos: usize) -> usize {
         let mut p = pos.min(self.data.len());
-        // Inline prefix scan avoids crossing into `#[target_feature]` AVX2 setup on short tokens.
+        // Inline prefix scan avoids crossing into SIMD setup on short tokens.
         let inline_end = (p + 8).min(self.data.len());
         while p < inline_end {
             if is_ws_or_delim(self.data[p]) {
@@ -650,46 +869,63 @@ impl<'a> SimdLexer<'a> {
             }
             p += 1;
         }
-        if self.use_avx2 && self.data.len() - p >= 32 {
-            // SAFETY: `self.use_avx2` is private and only set when AVX2 is enabled via
+        #[cfg(target_arch = "x86_64")]
+        if self.use_simd && self.data.len() - p >= 32 {
+            // SAFETY: `self.use_simd` is private and only set when AVX2 is enabled via
             // `target_feature` or `std::arch::is_x86_feature_detected!("avx2")`.
-            unsafe { find_ws_or_delim_avx2(self.data, p) }
-        } else {
-            find_ws_or_delim_scalar(self.data, p)
+            return unsafe { find_ws_or_delim_avx2(self.data, p) };
         }
+        #[cfg(target_arch = "aarch64")]
+        if self.use_simd && self.data.len() - p >= 16 {
+            // SAFETY: NEON is mandatory baseline ISA on `aarch64`.
+            return unsafe { find_ws_or_delim_neon(self.data, p) };
+        }
+        find_ws_or_delim_scalar(self.data, p)
     }
 
     #[inline]
     fn find_eol_at(&self, pos: usize) -> usize {
-        if self.use_avx2 {
-            // SAFETY: `self.use_avx2` is private and only set when AVX2 is enabled via
-            // `target_feature` or `std::arch::is_x86_feature_detected!("avx2")`.
-            unsafe { find_eol_avx2(self.data, pos) }
-        } else {
-            find_eol_scalar(self.data, pos)
+        #[cfg(target_arch = "x86_64")]
+        if self.use_simd {
+            // SAFETY: `self.use_simd` is private and only set when AVX2 is enabled.
+            return unsafe { find_eol_avx2(self.data, pos) };
         }
+        #[cfg(target_arch = "aarch64")]
+        if self.use_simd {
+            // SAFETY: NEON is mandatory baseline ISA on `aarch64`.
+            return unsafe { find_eol_neon(self.data, pos) };
+        }
+        find_eol_scalar(self.data, pos)
     }
 
     #[inline]
     fn find_lit_special_at(&self, pos: usize) -> usize {
-        if self.use_avx2 {
-            // SAFETY: `self.use_avx2` is private and only set when AVX2 is enabled via
-            // `target_feature` or `std::arch::is_x86_feature_detected!("avx2")`.
-            unsafe { find_lit_special_avx2(self.data, pos) }
-        } else {
-            find_lit_special_scalar(self.data, pos)
+        #[cfg(target_arch = "x86_64")]
+        if self.use_simd {
+            // SAFETY: `self.use_simd` is private and only set when AVX2 is enabled.
+            return unsafe { find_lit_special_avx2(self.data, pos) };
         }
+        #[cfg(target_arch = "aarch64")]
+        if self.use_simd {
+            // SAFETY: NEON is mandatory baseline ISA on `aarch64`.
+            return unsafe { find_lit_special_neon(self.data, pos) };
+        }
+        find_lit_special_scalar(self.data, pos)
     }
 
     #[inline]
     fn find_byte_at(&self, pos: usize, needle: u8) -> usize {
-        if self.use_avx2 {
-            // SAFETY: `self.use_avx2` is private and only set when AVX2 is enabled via
-            // `target_feature` or `std::arch::is_x86_feature_detected!("avx2")`.
-            unsafe { find_byte_avx2(self.data, pos, needle) }
-        } else {
-            find_byte_scalar(self.data, pos, needle)
+        #[cfg(target_arch = "x86_64")]
+        if self.use_simd {
+            // SAFETY: `self.use_simd` is private and only set when AVX2 is enabled.
+            return unsafe { find_byte_avx2(self.data, pos, needle) };
         }
+        #[cfg(target_arch = "aarch64")]
+        if self.use_simd {
+            // SAFETY: NEON is mandatory baseline ISA on `aarch64`.
+            return unsafe { find_byte_neon(self.data, pos, needle) };
+        }
+        find_byte_scalar(self.data, pos, needle)
     }
 
     /// Advances `pos` past all PDF whitespace and `% ...` comments.
@@ -837,12 +1073,21 @@ mod tests {
     #[test]
     fn test_cpu_features_detect() {
         let features = CpuFeatures::detect();
-        assert_eq!(features.avx2, std::arch::is_x86_feature_detected!("avx2"));
-        assert_eq!(
-            features.avx512f,
-            std::arch::is_x86_feature_detected!("avx512f")
-        );
-        assert_eq!(features.bmi2, std::arch::is_x86_feature_detected!("bmi2"));
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(features.avx2, std::arch::is_x86_feature_detected!("avx2"));
+            assert_eq!(
+                features.avx512f,
+                std::arch::is_x86_feature_detected!("avx512f")
+            );
+            assert_eq!(features.bmi2, std::arch::is_x86_feature_detected!("bmi2"));
+            assert!(!features.neon);
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert!(features.neon);
+            assert!(!features.avx2);
+        }
     }
 
     #[test]
@@ -867,6 +1112,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn test_skip_ws_avx2_exhaustive() {
         if !std::arch::is_x86_feature_detected!("avx2") {
@@ -911,6 +1157,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn test_find_ws_or_delim_avx2_exhaustive() {
         if !std::arch::is_x86_feature_detected!("avx2") {
@@ -955,6 +1202,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn test_internal_scanners_avx2_vs_scalar() {
         if !std::arch::is_x86_feature_detected!("avx2") {

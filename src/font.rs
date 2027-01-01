@@ -5783,6 +5783,84 @@ const fn sys_slot_index(family: SysFamily, bold: bool, italic: bool) -> usize {
 }
 
 fn sys_font_candidates(slot: usize) -> &'static [&'static str] {
+    #[cfg(target_os = "macos")]
+    {
+        match slot {
+            // Sans Regular
+            0 => &[
+                "/System/Library/Fonts/Supplemental/Arial.ttf",
+                "/System/Library/Fonts/Supplemental/Verdana.ttf",
+                "/Library/Fonts/Arial.ttf",
+            ],
+            // Sans Italic
+            1 => &[
+                "/System/Library/Fonts/Supplemental/Arial Italic.ttf",
+                "/System/Library/Fonts/Supplemental/Verdana Italic.ttf",
+                "/Library/Fonts/Arial Italic.ttf",
+            ],
+            // Sans Bold
+            2 => &[
+                "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+                "/System/Library/Fonts/Supplemental/Verdana Bold.ttf",
+                "/Library/Fonts/Arial Bold.ttf",
+            ],
+            // Sans BoldItalic
+            3 => &[
+                "/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf",
+                "/System/Library/Fonts/Supplemental/Verdana Bold Italic.ttf",
+                "/Library/Fonts/Arial Bold Italic.ttf",
+            ],
+            // Serif Regular
+            4 => &[
+                "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
+                "/System/Library/Fonts/Supplemental/Georgia.ttf",
+                "/Library/Fonts/Times New Roman.ttf",
+            ],
+            // Serif Italic
+            5 => &[
+                "/System/Library/Fonts/Supplemental/Times New Roman Italic.ttf",
+                "/System/Library/Fonts/Supplemental/Georgia Italic.ttf",
+                "/Library/Fonts/Times New Roman Italic.ttf",
+            ],
+            // Serif Bold
+            6 => &[
+                "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf",
+                "/System/Library/Fonts/Supplemental/Georgia Bold.ttf",
+                "/Library/Fonts/Times New Roman Bold.ttf",
+            ],
+            // Serif BoldItalic
+            7 => &[
+                "/System/Library/Fonts/Supplemental/Times New Roman Bold Italic.ttf",
+                "/System/Library/Fonts/Supplemental/Georgia Bold Italic.ttf",
+                "/Library/Fonts/Times New Roman Bold Italic.ttf",
+            ],
+            // Mono Regular
+            8 => &[
+                "/System/Library/Fonts/Supplemental/Courier New.ttf",
+                "/System/Library/Fonts/Supplemental/Andale Mono.ttf",
+                "/Library/Fonts/Courier New.ttf",
+            ],
+            // Mono Italic
+            9 => &[
+                "/System/Library/Fonts/Supplemental/Courier New Italic.ttf",
+                "/System/Library/Fonts/Supplemental/Andale Mono.ttf",
+                "/Library/Fonts/Courier New Italic.ttf",
+            ],
+            // Mono Bold
+            10 => &[
+                "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
+                "/System/Library/Fonts/Supplemental/Andale Mono.ttf",
+                "/Library/Fonts/Courier New Bold.ttf",
+            ],
+            // Mono BoldItalic
+            _ => &[
+                "/System/Library/Fonts/Supplemental/Courier New Bold Italic.ttf",
+                "/System/Library/Fonts/Supplemental/Andale Mono.ttf",
+                "/Library/Fonts/Courier New Bold Italic.ttf",
+            ],
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
     match slot {
         // Sans Regular
         0 => &[

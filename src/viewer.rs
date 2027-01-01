@@ -1,6 +1,10 @@
 //! Step 5: Lock-free `ViewerEngine` compositor with AVX2 `RGBA8888 -> BGRA/XRGB8888`
 //! blitting and core-pinned `SpscQueue` background tile prefetching.
 
+#[cfg(target_arch = "aarch64")]
+use core::arch::aarch64::{
+    vdupq_n_u32, vld1q_u8, vorrq_u32, vqtbl1q_u8, vreinterpretq_u32_u8, vst1q_u32,
+};
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{
     __m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_set1_epi32, _mm256_setr_epi8,
@@ -1579,8 +1583,62 @@ pub unsafe fn blit_rgba_to_bgra_avx2(dst: &mut [u32], src: &[u32]) {
     }
 }
 
-/// Converts `src` (`RGBA8888`) into `dst` (`BGRA/XRGB8888`), dispatching to AVX2 at compile
-/// time when enabled or at runtime otherwise.
+/// ARM64 NEON RGBA8888 -> BGRA/XRGB8888 pixel swizzler processing 16 pixels per unrolled iter.
+///
+/// # Safety
+///
+/// Caller must ensure the CPU supports the `neon` target feature (baseline on `aarch64`).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub fn blit_rgba_to_bgra_neon(dst: &mut [u32], src: &[u32]) {
+    let n = dst.len().min(src.len());
+    let mut i = 0usize;
+    const SHUF: [u8; 16] = [2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15];
+    // SAFETY: `SHUF` is a static 16-byte array valid for NEON load.
+    let shuf = unsafe { vld1q_u8(SHUF.as_ptr()) };
+    let alpha_ff = vdupq_n_u32(0xFF00_0000);
+    let dst_ptr = dst.as_mut_ptr().cast::<u8>();
+    let src_ptr = src.as_ptr().cast::<u8>();
+
+    while i + 16 <= n {
+        // SAFETY: `i + 16 <= n <= dst.len().min(src.len())`, so 64 bytes at `src_ptr`/`dst_ptr`
+        // offset `i * 4` are in bounds and non-aliasing.
+        unsafe {
+            let v0 = vld1q_u8(src_ptr.add(i * 4));
+            let v1 = vld1q_u8(src_ptr.add((i + 4) * 4));
+            let v2 = vld1q_u8(src_ptr.add((i + 8) * 4));
+            let v3 = vld1q_u8(src_ptr.add((i + 12) * 4));
+
+            let b0 = vorrq_u32(vreinterpretq_u32_u8(vqtbl1q_u8(v0, shuf)), alpha_ff);
+            let b1 = vorrq_u32(vreinterpretq_u32_u8(vqtbl1q_u8(v1, shuf)), alpha_ff);
+            let b2 = vorrq_u32(vreinterpretq_u32_u8(vqtbl1q_u8(v2, shuf)), alpha_ff);
+            let b3 = vorrq_u32(vreinterpretq_u32_u8(vqtbl1q_u8(v3, shuf)), alpha_ff);
+
+            vst1q_u32(dst_ptr.add(i * 4).cast::<u32>(), b0);
+            vst1q_u32(dst_ptr.add((i + 4) * 4).cast::<u32>(), b1);
+            vst1q_u32(dst_ptr.add((i + 8) * 4).cast::<u32>(), b2);
+            vst1q_u32(dst_ptr.add((i + 12) * 4).cast::<u32>(), b3);
+        }
+        i += 16;
+    }
+
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`, so 16 bytes at `src_ptr`/`dst_ptr` offset `i * 4` are valid.
+        unsafe {
+            let v = vld1q_u8(src_ptr.add(i * 4));
+            let bgra = vorrq_u32(vreinterpretq_u32_u8(vqtbl1q_u8(v, shuf)), alpha_ff);
+            vst1q_u32(dst_ptr.add(i * 4).cast::<u32>(), bgra);
+        }
+        i += 4;
+    }
+
+    if i < n {
+        blit_rgba_to_bgra_scalar(&mut dst[i..n], &src[i..n]);
+    }
+}
+
+/// Converts `src` (`RGBA8888`) into `dst` (`BGRA/XRGB8888`), dispatching to AVX2 (`x86_64`)
+/// or NEON (`aarch64`).
 #[inline]
 pub fn blit_rgba_to_bgra(dst: &mut [u32], src: &[u32]) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -1601,7 +1659,12 @@ pub fn blit_rgba_to_bgra(dst: &mut [u32], src: &[u32]) {
         }
         blit_rgba_to_bgra_scalar(dst, src);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is mandatory baseline ISA on `aarch64`.
+    unsafe {
+        blit_rgba_to_bgra_neon(dst, src);
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     blit_rgba_to_bgra_scalar(dst, src);
 }
 
@@ -2870,6 +2933,34 @@ impl ArenaRenderer {
         self.threads
     }
 
+    fn mark_used_fonts(dl: &DisplayList, used: &mut [bool], depth: u8) {
+        if depth >= 16 {
+            used.fill(true);
+            return;
+        }
+        for &fid in &dl.glyphs.font_id {
+            if let Some(slot) = used.get_mut(fid as usize) {
+                *slot = true;
+            }
+        }
+        for pat in &dl.patterns {
+            if let crate::display_list::CompiledPattern::Tiling { cell_dl, .. } = pat {
+                if !cell_dl.fonts.is_empty() {
+                    used.fill(true);
+                    return;
+                }
+                Self::mark_used_fonts(cell_dl, used, depth + 1);
+            }
+        }
+        for spec in &dl.soft_masks {
+            if !spec.group_dl.fonts.is_empty() {
+                used.fill(true);
+                return;
+            }
+            Self::mark_used_fonts(&spec.group_dl, used, depth + 1);
+        }
+    }
+
     /// Renders 1-based `page_1based` fitted so its longest side equals `lado_px`.
     pub fn render_page_rgb24(
         &mut self,
@@ -2885,6 +2976,7 @@ impl ArenaRenderer {
             return Err(PdfError::PageOutOfRange);
         }
 
+        let profile = std::env::var_os("ZPDF_PROFILE").is_some();
         let prep_t0 = Instant::now();
         self.arena.reset();
         self.dl.clear();
@@ -2892,9 +2984,46 @@ impl ArenaRenderer {
         let doc = PdfDoc::new(self.shared.file.as_bytes(), &self.shared.xref);
         self.compiler
             .compile_page_into(&doc, page_1based - 1, &self.arena, &mut self.dl)?;
-        self.font_cache
-            .load_into_registry(&doc, &self.dl.fonts, &self.arena, &mut self.registry);
+        let compile_us = prep_t0.elapsed().as_micros() as u64;
+
+        let fonts_t0 = Instant::now();
+        let total_fonts = self.dl.fonts.len();
+        let mut used_fonts = vec![false; total_fonts];
+        Self::mark_used_fonts(&self.dl, &mut used_fonts, 0);
+        let used_font_count = used_fonts.iter().filter(|&&u| u).count();
+        let any_used_inline = self
+            .dl
+            .fonts
+            .iter()
+            .zip(&used_fonts)
+            .any(|(entry, &used)| used && entry.obj_ref.is_none());
+        if any_used_inline {
+            self.font_cache.load_into_registry(
+                &doc,
+                &self.dl.fonts,
+                &self.arena,
+                &mut self.registry,
+            );
+        } else {
+            self.registry.clear();
+            for (idx, entry) in self.dl.fonts.iter().enumerate() {
+                let Ok(font_id) = u16::try_from(idx) else {
+                    break;
+                };
+                if !used_fonts[idx] {
+                    continue;
+                }
+                if let Some(font_ref) = entry.obj_ref {
+                    let arc = self.font_cache.get_or_load_arc(&doc, font_ref, &self.arena);
+                    self.registry.register_arc(font_id, arc);
+                }
+            }
+        }
+        let fonts_us = fonts_t0.elapsed().as_micros() as u64;
+
+        let images_t0 = Instant::now();
         decode_dl_images(&doc, &self.dl, &self.arena, &mut self.page_images);
+        let images_us = images_t0.elapsed().as_micros() as u64;
 
         let cb = self.dl.crop_box;
         let mb = self.dl.media_box;
@@ -2943,8 +3072,11 @@ impl ArenaRenderer {
         let w_out = w_px as usize;
         let prep_us = prep_t0.elapsed().as_micros() as u64;
 
+        let alloc_t0 = Instant::now();
+        let mut rgb24 = vec![0u8; rgb_bytes];
+        let alloc_us = alloc_t0.elapsed().as_micros() as u64;
+
         let raster_t0 = Instant::now();
-        let mut rgb24 = vec![255u8; rgb_bytes];
         let views = image_views(&self.page_images);
 
         let tiles_x = unrot_w.div_ceil(TILE_SIZE);
@@ -2987,8 +3119,20 @@ impl ArenaRenderer {
                 render_arena_tile(idx, geom, dl, registry, views, w, out);
             }
         } else {
-            // Dynamic work distribution: a single relaxed atomic counter hands out tile
-            // indices (row-major), so dense tiles don't stall a statically assigned thread.
+            // Center-first LPT tile dispatch: dense interior tiles start first so
+            // sparse border tiles fill the tail instead of stalling the final thread.
+            let mut tile_order: Vec<usize> = (0..n_tiles).collect();
+            let cx2 = tiles_x as isize;
+            let cy2 = tiles_y as isize;
+            tile_order.sort_unstable_by_key(|&idx| {
+                let tx = (idx % tiles_x) as isize;
+                let ty = (idx / tiles_x) as isize;
+                let dx = tx * 2 + 1 - cx2;
+                let dy = ty * 2 + 1 - cy2;
+                dx * dx + dy * dy
+            });
+            let tile_order = &tile_order[..];
+
             let next = core::sync::atomic::AtomicUsize::new(0);
             let next = &next;
             let (main_w, rest) = self.workers[..n_threads]
@@ -2998,24 +3142,43 @@ impl ArenaRenderer {
                 for w in rest.iter_mut() {
                     s.spawn(move || {
                         loop {
-                            let idx = next.fetch_add(1, Ordering::Relaxed);
-                            if idx >= n_tiles {
+                            let slot = next.fetch_add(1, Ordering::Relaxed);
+                            if slot >= n_tiles {
                                 break;
                             }
+                            let idx = tile_order[slot];
                             render_arena_tile(idx, geom, dl, registry, views, w, out);
                         }
                     });
                 }
                 loop {
-                    let idx = next.fetch_add(1, Ordering::Relaxed);
-                    if idx >= n_tiles {
+                    let slot = next.fetch_add(1, Ordering::Relaxed);
+                    if slot >= n_tiles {
                         break;
                     }
+                    let idx = tile_order[slot];
                     render_arena_tile(idx, geom, dl, registry, views, main_w, out);
                 }
             });
         }
         let raster_us = raster_t0.elapsed().as_micros() as u64;
+        if profile {
+            eprintln!(
+                "[zpdf-profile] p={} {}x{} compile={:.2}ms fonts={:.2}ms images={:.2}ms alloc={:.2}ms raster={:.2}ms tiles={} threads={} used_fonts={}/{}",
+                page_1based,
+                w_px,
+                h_px,
+                compile_us as f64 / 1000.0,
+                fonts_us as f64 / 1000.0,
+                images_us as f64 / 1000.0,
+                alloc_us as f64 / 1000.0,
+                raster_us as f64 / 1000.0,
+                n_tiles,
+                n_threads,
+                used_font_count,
+                total_fonts,
+            );
+        }
 
         Ok(ArenaPageOutput {
             w_pt: out_w_pt * f64::from(self.dl.user_unit),
@@ -3033,7 +3196,7 @@ impl ArenaRenderer {
 #[inline(never)]
 pub fn run_viewer(path: impl AsRef<Path>) -> Result<(), PdfError> {
     let mut engine = ViewerEngine::open(path, 1280, 720, true)?;
-    let mut win = NativeWindow::open(1280, 720, "zpdf")?;
+    let mut win = NativeWindow::open(1280, 720, "Jina")?;
 
     let (w, h) = win.size();
     let _ = engine.composite_frame(win.framebuffer_mut(), w, h);

@@ -111,6 +111,7 @@ pub enum StreamFilter {
     RunLengthDecode,
     CcittFaxDecode,
     DctDecode,
+    Jbig2Decode,
 }
 
 /// Optional decode parameters associated with a [`StreamFilter`].
@@ -1869,6 +1870,22 @@ fn decode_ccitt_g3_1d(
 
     loop {
         if params.rows > 0 && decoded_rows >= params.rows {
+            if params.end_of_block {
+                let saved_pos = reader.pos;
+                let saved_buf = reader.buf;
+                let saved_bits = reader.bits;
+                if let Ok(true) = reader.try_consume_eol() {
+                    if !matches!(reader.try_consume_eol(), Ok(true)) {
+                        reader.pos = saved_pos;
+                        reader.buf = saved_buf;
+                        reader.bits = saved_bits;
+                    }
+                } else {
+                    reader.pos = saved_pos;
+                    reader.buf = saved_buf;
+                    reader.bits = saved_bits;
+                }
+            }
             break;
         }
         if params.encoded_byte_align && !params.end_of_line {
@@ -2039,6 +2056,22 @@ fn decode_ccitt_g4_2d(
 
     loop {
         if params.rows > 0 && decoded_rows >= params.rows {
+            if params.end_of_block {
+                let saved_pos = reader.pos;
+                let saved_buf = reader.buf;
+                let saved_bits = reader.bits;
+                if let Ok(true) = reader.try_consume_eol() {
+                    if !matches!(reader.try_consume_eol(), Ok(true)) {
+                        reader.pos = saved_pos;
+                        reader.buf = saved_buf;
+                        reader.bits = saved_bits;
+                    }
+                } else {
+                    reader.pos = saved_pos;
+                    reader.buf = saved_buf;
+                    reader.bits = saved_bits;
+                }
+            }
             break;
         }
         if params.encoded_byte_align && !params.end_of_line {
@@ -2087,6 +2120,9 @@ fn decode_ccitt_g4_2d(
                 Mode2D::Pass => {
                     let (_b1, b2) =
                         find_b1_b2(&ref_changes, &mut ref_idx, col, a0_start, color, columns);
+                    if b2 <= col {
+                        return Err(PdfError::FilterError("ccitt pass made no progress"));
+                    }
                     if color == 1 {
                         set_black_bits(&mut row, col, b2);
                     }
@@ -2096,6 +2132,9 @@ fn decode_ccitt_g4_2d(
                 Mode2D::Horizontal => {
                     let run1 = decode_ccitt_run(reader, color == 0)?;
                     let run2 = decode_ccitt_run(reader, color != 0)?;
+                    if run1 == 0 && run2 == 0 {
+                        return Err(PdfError::FilterError("ccitt horizontal zero run"));
+                    }
                     let a1 = col
                         .checked_add(run1)
                         .ok_or(PdfError::FilterError("ccitt run exceeds columns"))?;
@@ -2207,6 +2246,29 @@ pub fn decode_ccitt_fax(
     max_output: usize,
 ) -> Result<Vec<u8>, PdfError> {
     decode_ccitt_with_consumed(input, params, max_output).map(|(out, _)| out)
+}
+
+/// Decodes a JBIG2 embedded ITU-T T.6 MMR (Group 4 2D) stream with `1 = black` polarity,
+/// returning `(decoded_bytes, bytes_consumed)`.
+pub(crate) fn decode_ccitt_g4_mmr(
+    input: &[u8],
+    width: usize,
+    height: usize,
+    max_output: usize,
+) -> Result<(Vec<u8>, usize), PdfError> {
+    decode_ccitt_with_consumed(
+        input,
+        CcittParams {
+            k: -1,
+            end_of_line: false,
+            encoded_byte_align: false,
+            columns: width,
+            rows: height,
+            end_of_block: true,
+            black_is_1: true,
+        },
+        max_output,
+    )
 }
 
 /// Decodes an ISO 32000-1 §7.4.4 `/LZWDecode` stream (MSB-first 9..=12-bit variable codes).
@@ -2386,6 +2448,7 @@ pub fn decode_filter(
             }
             _ => Err(PdfError::FilterError("decode parms not supported for dct")),
         },
+        StreamFilter::Jbig2Decode => crate::jbig2::decode_jbig2(&[], raw, max_output),
     }
 }
 
