@@ -3298,9 +3298,8 @@ fn parse_type1_encoding(ascii: &[u8]) -> Vec<(u8, String)> {
         }
         return enc;
     }
-    // Parse `dup <code> /<name> put`
-    let limit = find_bytes(tail, b"def").unwrap_or(tail.len());
-    let slice = &tail[..limit];
+    // Parse `dup <code> /<name> put` up to the `def` token (not the `def` inside `/.notdef`).
+    let slice = tail;
     let mut tokens: Vec<&[u8]> = Vec::new();
     let mut i = 0usize;
     while i < slice.len() {
@@ -3319,6 +3318,9 @@ fn parse_type1_encoding(ascii: &[u8]) -> Vec<(u8, String)> {
         let start = i;
         while i < slice.len() && !crate::simd_lexer::is_pdf_ws(slice[i]) {
             i += 1;
+        }
+        if &slice[start..i] == b"def" {
+            break;
         }
         tokens.push(&slice[start..i]);
     }
@@ -3691,6 +3693,9 @@ impl Type1Font {
             in_subpath: false,
             finished: false,
             ops: 0,
+            flex: false,
+            flex_pts: [(0.0, 0.0); 7],
+            flex_n: 0,
         };
         if !vm.exec(cs, 0, out) {
             return false;
@@ -3715,9 +3720,26 @@ struct Type1Vm<'a> {
     in_subpath: bool,
     finished: bool,
     ops: usize,
+    /// Inside a Type 1 flex (othersubrs 1..0): moves collect curve points instead of drawing.
+    flex: bool,
+    flex_pts: [(f32, f32); 7],
+    flex_n: usize,
 }
 
 impl Type1Vm<'_> {
+    /// Emits a moveto at the current point, or records it as a flex point.
+    fn move_to(&mut self, out: &mut GlyphOutline) {
+        if self.flex {
+            if self.flex_n < self.flex_pts.len() {
+                self.flex_pts[self.flex_n] = (self.x, self.y);
+                self.flex_n += 1;
+            }
+            return;
+        }
+        out.segs.push(OutlineSeg::MoveTo(self.x, self.y));
+        self.in_subpath = true;
+    }
+
     #[inline]
     fn push(&mut self, v: f32) -> bool {
         if self.sp >= MAX_CS_STACK || !v.is_finite() {
@@ -3784,8 +3806,7 @@ impl Type1Vm<'_> {
                         return false;
                     }
                     self.y += self.stack[0];
-                    out.segs.push(OutlineSeg::MoveTo(self.x, self.y));
-                    self.in_subpath = true;
+                    self.move_to(out);
                     self.sp = 0;
                 }
                 5 => {
@@ -3882,8 +3903,7 @@ impl Type1Vm<'_> {
                     }
                     self.x += self.stack[0];
                     self.y += self.stack[1];
-                    out.segs.push(OutlineSeg::MoveTo(self.x, self.y));
-                    self.in_subpath = true;
+                    self.move_to(out);
                     self.sp = 0;
                 }
                 22 => {
@@ -3892,8 +3912,7 @@ impl Type1Vm<'_> {
                         return false;
                     }
                     self.x += self.stack[0];
-                    out.segs.push(OutlineSeg::MoveTo(self.x, self.y));
-                    self.in_subpath = true;
+                    self.move_to(out);
                     self.sp = 0;
                 }
                 30 => {
@@ -4026,7 +4045,34 @@ impl Type1Vm<'_> {
                                         self.ps_sp += 1;
                                     }
                                 }
+                                let which = self.stack[self.sp - 1] as i32;
                                 self.sp = self.sp.saturating_sub(n + 2);
+                                match which {
+                                    // flex start: the next 7 moves are the reference point and two curves
+                                    1 => {
+                                        self.flex = true;
+                                        self.flex_n = 0;
+                                    }
+                                    // flex end: draw both curves, leave the end point for `pop pop setcurrentpoint`
+                                    0 if self.flex => {
+                                        self.flex = false;
+                                        if self.flex_n == 7 {
+                                            let p = self.flex_pts;
+                                            out.segs.push(OutlineSeg::CubicTo(
+                                                p[1].0, p[1].1, p[2].0, p[2].1, p[3].0, p[3].1,
+                                            ));
+                                            out.segs.push(OutlineSeg::CubicTo(
+                                                p[4].0, p[4].1, p[5].0, p[5].1, p[6].0, p[6].1,
+                                            ));
+                                            self.x = p[6].0;
+                                            self.y = p[6].1;
+                                        }
+                                        self.ps_stack[0] = self.y;
+                                        self.ps_stack[1] = self.x;
+                                        self.ps_sp = 2;
+                                    }
+                                    _ => {}
+                                }
                             } else {
                                 self.sp = 0;
                             }
@@ -8025,6 +8071,90 @@ endcmap
         assert!(t1.glyph_outline(gid, &mut outline));
         assert_eq!(outline.advance_units, 1000.0);
         assert!(outline.segs.len() >= 4);
+    }
+
+    /// pdfTeX-style builtin encoding (`/.notdef` before the entries) and a flex glyph,
+    /// as in the Computer Modern fonts of LaTeX papers.
+    #[test]
+    fn type1_pdftex_encoding_and_flex() {
+        let encrypt = |plain: &[u8], mut r: u16| -> Vec<u8> {
+            let mut out = Vec::with_capacity(plain.len());
+            for &p in plain {
+                let c = p ^ ((r >> 8) as u8);
+                r = u16::from(c)
+                    .wrapping_add(r)
+                    .wrapping_mul(52845)
+                    .wrapping_add(22719);
+                out.push(c);
+            }
+            out
+        };
+        let n = |v: i32| (v + 139) as u8; // one-byte charstring number, -107..=107
+        let mut cs = vec![0u8, 0, 0, 0];
+        cs.extend_from_slice(&[n(0), 248, 136, 13]); // hsbw 0 500
+        cs.extend_from_slice(&[n(10), n(0), 21]); // rmoveto -> (10, 0)
+        cs.extend_from_slice(&[n(0), n(1), 12, 16]); // 0 1 callothersubr: flex start
+        for (dx, dy) in [
+            (20, 0),
+            (10, 5),
+            (10, 0),
+            (10, -5),
+            (10, -5),
+            (10, 0),
+            (10, 5),
+        ] {
+            cs.extend_from_slice(&[n(dx), n(dy), 21, n(0), n(2), 12, 16]);
+        }
+        // 50 90 0 3 0 callothersubr pop pop setcurrentpoint: flex end
+        cs.extend_from_slice(&[
+            n(50),
+            n(90),
+            n(0),
+            n(3),
+            n(0),
+            12,
+            16,
+            12,
+            17,
+            12,
+            17,
+            12,
+            33,
+        ]);
+        cs.extend_from_slice(&[9, 14]); // closepath endchar
+        let cs_enc = encrypt(&cs, 4330);
+
+        let mut priv_plain = b"1234/lenIV 4 def /CharStrings 1 dict dup begin /comma ".to_vec();
+        priv_plain.extend_from_slice(format!("{} RD ", cs_enc.len()).as_bytes());
+        priv_plain.extend_from_slice(&cs_enc);
+        priv_plain.extend_from_slice(b" ND end readonly def");
+        let priv_enc = encrypt(&priv_plain, 55665);
+        let ascii = b"%!PS-AdobeFont-1.0: CMMI10\n/FontMatrix [0.001 0 0 0.001 0 0] readonly def\n/Encoding 256 array\n0 1 255 {1 index exch /.notdef put} for\ndup 59 /comma put\nreadonly def\ncurrentfile eexec\n";
+        let mut stream = ascii.to_vec();
+        stream.extend_from_slice(&priv_enc);
+
+        let t1 = Type1Font::parse(&stream, Some(ascii.len()), Some(priv_enc.len())).unwrap();
+        let gid = t1.gid_by_code(59).expect("builtin encoding past /.notdef");
+        let mut out = GlyphOutline::default();
+        assert!(t1.glyph_outline(gid, &mut out));
+        let moves = out
+            .segs
+            .iter()
+            .filter(|s| matches!(s, OutlineSeg::MoveTo(..)))
+            .count();
+        assert_eq!(
+            moves, 1,
+            "flex points must not open subpaths: {:?}",
+            out.segs
+        );
+        assert!(
+            out.segs
+                .contains(&OutlineSeg::CubicTo(40.0, 5.0, 50.0, 5.0, 60.0, 0.0))
+        );
+        assert!(
+            out.segs
+                .contains(&OutlineSeg::CubicTo(70.0, -5.0, 80.0, -5.0, 90.0, 0.0))
+        );
     }
 
     #[test]
