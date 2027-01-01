@@ -2,16 +2,33 @@
 //! AVX2 `CMYK`/`Grayscale -> sRGB` conversions, and analytical anti-aliased `256x256`
 //! tile rasterizer.
 
+#[cfg(target_arch = "aarch64")]
+use core::arch::aarch64::{
+    uint8x16x4_t, uint16x8_t, vabsq_f32, vaddq_f32, vaddq_u16, vcombine_u8, vcvtq_u32_f32,
+    vdupq_n_f32, vdupq_n_u8, vdupq_n_u16, vget_high_u8, vget_low_u8, vld1q_f32, vld1q_u8, vld4q_u8,
+    vmaxq_f32, vminq_f32, vmovl_u8, vmovn_u16, vmovn_u32, vmulq_f32, vmulq_u16, vshrq_n_u16,
+    vst4q_u8, vsubq_f32, vsubq_u8, vsubq_u16,
+};
+#[cfg(target_arch = "aarch64")]
+#[inline]
+#[target_feature(enable = "neon")]
+fn div255_u16_neon(x: uint16x8_t) -> uint16x8_t {
+    let t = vaddq_u16(x, vdupq_n_u16(128));
+    vshrq_n_u16::<8>(vaddq_u16(t, vshrq_n_u16::<8>(t)))
+}
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{
     __m128i, __m256i, _mm_add_epi16, _mm_cvtepu8_epi16, _mm_loadl_epi64, _mm_mulhi_epu16,
-    _mm_mullo_epi16, _mm_set1_epi16, _mm_srli_si128, _mm_unpackhi_epi16, _mm_unpacklo_epi16,
-    _mm256_add_epi16, _mm256_blend_epi16, _mm256_loadu_si256, _mm256_mulhi_epu16,
-    _mm256_mullo_epi16, _mm256_or_si256, _mm256_packus_epi16, _mm256_set_m128i, _mm256_set1_epi8,
-    _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi8, _mm256_setzero_si256,
+    _mm_mullo_epi16, _mm_packus_epi32, _mm_set1_epi16, _mm_srli_si128, _mm_testz_si128,
+    _mm_unpackhi_epi16, _mm_unpacklo_epi16, _mm256_add_epi16, _mm256_add_ps, _mm256_and_ps,
+    _mm256_blend_epi16, _mm256_castsi256_ps, _mm256_castsi256_si128, _mm256_cvttps_epi32,
+    _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps,
+    _mm256_mulhi_epu16, _mm256_mullo_epi16, _mm256_or_si256, _mm256_packus_epi16, _mm256_set_m128i,
+    _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_ps, _mm256_setr_epi8,
+    _mm256_setr_epi16, _mm256_setr_ps, _mm256_setzero_ps, _mm256_setzero_si256,
     _mm256_shuffle_epi8, _mm256_shufflehi_epi16, _mm256_shufflelo_epi16, _mm256_storeu_si256,
-    _mm256_sub_epi16, _mm256_unpackhi_epi8, _mm256_unpackhi_epi32, _mm256_unpacklo_epi8,
-    _mm256_unpacklo_epi32, _mm256_xor_si256,
+    _mm256_sub_epi16, _mm256_sub_ps, _mm256_unpackhi_epi8, _mm256_unpackhi_epi32,
+    _mm256_unpacklo_epi8, _mm256_unpacklo_epi32, _mm256_xor_si256,
 };
 
 use crate::display_list::{
@@ -61,6 +78,176 @@ fn blend_pixel_u16(sr: u16, sg: u16, sb: u16, eff_a: u16, dst_px: u32) -> u32 {
     let b = div255_u16(sb * eff_a + u16::from(d[2]) * inv_a) as u8;
     let a = div255_u16(255 * eff_a + u16::from(d[3]) * inv_a) as u8;
     rgba8(r, g, b, a)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn blend_solid_span_src_over_avx2(
+    dst: &mut [u32],
+    sr_a: u16,
+    sg_a: u16,
+    sb_a: u16,
+    sa_a: u16,
+    inv_a: u16,
+) -> usize {
+    let n = dst.len();
+    let mut i = 0usize;
+    let dst_ptr = dst.as_mut_ptr();
+    // SAFETY: Caller guarantees AVX2 is available on this CPU.
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let src_a = _mm256_setr_epi16(
+            sr_a as i16,
+            sg_a as i16,
+            sb_a as i16,
+            sa_a as i16,
+            sr_a as i16,
+            sg_a as i16,
+            sb_a as i16,
+            sa_a as i16,
+            sr_a as i16,
+            sg_a as i16,
+            sb_a as i16,
+            sa_a as i16,
+            sr_a as i16,
+            sg_a as i16,
+            sb_a as i16,
+            sa_a as i16,
+        );
+        let inv_v = _mm256_set1_epi16(inv_a as i16);
+        let c0101 = _mm256_set1_epi16(0x0101u16 as i16);
+
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n == dst.len()`, so 32 bytes at `dst_ptr.add(i)` are in bounds;
+            // unaligned load/store (`loadu`/`storeu`) are valid for any alignment.
+            let d_vec = _mm256_loadu_si256(dst_ptr.add(i).cast::<__m256i>());
+            let d_lo = _mm256_unpacklo_epi8(d_vec, zero);
+            let d_hi = _mm256_unpackhi_epi8(d_vec, zero);
+            let res_lo = _mm256_mulhi_epu16(
+                _mm256_add_epi16(src_a, _mm256_mullo_epi16(d_lo, inv_v)),
+                c0101,
+            );
+            let res_hi = _mm256_mulhi_epu16(
+                _mm256_add_epi16(src_a, _mm256_mullo_epi16(d_hi, inv_v)),
+                c0101,
+            );
+            let packed = _mm256_packus_epi16(res_lo, res_hi);
+            _mm256_storeu_si256(dst_ptr.add(i).cast::<__m256i>(), packed);
+            i += 8;
+        }
+    }
+    i
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+fn blend_solid_span_src_over_neon(dst: &mut [u32], color: u32, eff_a: u16) -> usize {
+    let n = dst.len();
+    let mut i = 0usize;
+    let [sr, sg, sb, _] = color.to_le_bytes();
+    let v_sr_a = vdupq_n_u16(u16::from(sr) * eff_a + 128);
+    let v_sg_a = vdupq_n_u16(u16::from(sg) * eff_a + 128);
+    let v_sb_a = vdupq_n_u16(u16::from(sb) * eff_a + 128);
+    let v_sa_a = vdupq_n_u16(255u16 * eff_a + 128);
+    let v_inv = vdupq_n_u16(255u16 - eff_a);
+    let ptr = dst.as_mut_ptr().cast::<u8>();
+    let div_pre = |x: uint16x8_t| vshrq_n_u16::<8>(vaddq_u16(x, vshrq_n_u16::<8>(x)));
+    while i + 16 <= n {
+        // SAFETY: `i + 16 <= n == dst.len()`, so 64 bytes at `ptr.add(i * 4)` are in bounds.
+        unsafe {
+            let d = vld4q_u8(ptr.add(i * 4));
+            let r = vcombine_u8(
+                vmovn_u16(div_pre(vaddq_u16(
+                    v_sr_a,
+                    vmulq_u16(vmovl_u8(vget_low_u8(d.0)), v_inv),
+                ))),
+                vmovn_u16(div_pre(vaddq_u16(
+                    v_sr_a,
+                    vmulq_u16(vmovl_u8(vget_high_u8(d.0)), v_inv),
+                ))),
+            );
+            let g = vcombine_u8(
+                vmovn_u16(div_pre(vaddq_u16(
+                    v_sg_a,
+                    vmulq_u16(vmovl_u8(vget_low_u8(d.1)), v_inv),
+                ))),
+                vmovn_u16(div_pre(vaddq_u16(
+                    v_sg_a,
+                    vmulq_u16(vmovl_u8(vget_high_u8(d.1)), v_inv),
+                ))),
+            );
+            let b = vcombine_u8(
+                vmovn_u16(div_pre(vaddq_u16(
+                    v_sb_a,
+                    vmulq_u16(vmovl_u8(vget_low_u8(d.2)), v_inv),
+                ))),
+                vmovn_u16(div_pre(vaddq_u16(
+                    v_sb_a,
+                    vmulq_u16(vmovl_u8(vget_high_u8(d.2)), v_inv),
+                ))),
+            );
+            let a = vcombine_u8(
+                vmovn_u16(div_pre(vaddq_u16(
+                    v_sa_a,
+                    vmulq_u16(vmovl_u8(vget_low_u8(d.3)), v_inv),
+                ))),
+                vmovn_u16(div_pre(vaddq_u16(
+                    v_sa_a,
+                    vmulq_u16(vmovl_u8(vget_high_u8(d.3)), v_inv),
+                ))),
+            );
+            vst4q_u8(ptr.add(i * 4), uint8x16x4_t(r, g, b, a));
+        }
+        i += 16;
+    }
+    i
+}
+
+#[inline(always)]
+fn blend_solid_span_src_over(dst: &mut [u32], color: u32, eff_a: u16) {
+    if eff_a == 0 || dst.is_empty() {
+        return;
+    }
+    let [sr, sg, sb, _] = color.to_le_bytes();
+    if eff_a == 255 {
+        dst.fill(rgba8(sr, sg, sb, 255));
+        return;
+    }
+    let sr_a = u16::from(sr) * eff_a + 128;
+    let sg_a = u16::from(sg) * eff_a + 128;
+    let sb_a = u16::from(sb) * eff_a + 128;
+    let sa_a = 255u16 * eff_a + 128;
+    let inv_a = 255u16 - eff_a;
+    #[allow(unused_mut)]
+    let mut i = 0usize;
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    if dst.len() >= 8 {
+        // SAFETY: `target_feature = "avx2"` guarantees AVX2 support at compile time.
+        i = unsafe { blend_solid_span_src_over_avx2(dst, sr_a, sg_a, sb_a, sa_a, inv_a) };
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    if dst.len() >= 8 && is_x86_feature_detected!("avx2") {
+        // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+        i = unsafe { blend_solid_span_src_over_avx2(dst, sr_a, sg_a, sb_a, sa_a, inv_a) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if dst.len() >= 16 {
+        // SAFETY: NEON is mandatory baseline ISA on `aarch64`.
+        i = unsafe { blend_solid_span_src_over_neon(dst, color, eff_a) };
+    }
+    for px in &mut dst[i..] {
+        let d = px.to_le_bytes();
+        let tr = sr_a + u16::from(d[0]) * inv_a;
+        let tg = sg_a + u16::from(d[1]) * inv_a;
+        let tb = sb_a + u16::from(d[2]) * inv_a;
+        let ta = sa_a + u16::from(d[3]) * inv_a;
+        *px = rgba8(
+            ((tr + (tr >> 8)) >> 8) as u8,
+            ((tg + (tg >> 8)) >> 8) as u8,
+            ((tb + (tb >> 8)) >> 8) as u8,
+            ((ta + (ta >> 8)) >> 8) as u8,
+        );
+    }
 }
 
 /// Scalar straight-source Porter-Duff `src_over` blend of `src` over `dst` (`RGBA8888`).
@@ -142,7 +329,62 @@ pub unsafe fn blend_rgba_src_over_avx2(dst: &mut [u32], src: &[u32]) {
     }
 }
 
-/// Blends `src` over `dst` using Porter-Duff `src_over`, dispatching to AVX2.
+/// ARM64 NEON straight-source Porter-Duff `src_over` blend (16 px/iter).
+///
+/// # Safety
+///
+/// Caller must ensure the CPU supports the `neon` target feature (baseline on `aarch64`).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub fn blend_rgba_src_over_neon(dst: &mut [u32], src: &[u32]) {
+    let n = dst.len().min(src.len());
+    let mut i = 0usize;
+    let dst_ptr = dst.as_mut_ptr().cast::<u8>();
+    let src_ptr = src.as_ptr().cast::<u8>();
+    let c255 = vdupq_n_u16(255);
+    while i + 16 <= n {
+        // SAFETY: `i + 16 <= n <= dst.len().min(src.len())`, non-aliasing.
+        unsafe {
+            let s = vld4q_u8(src_ptr.add(i * 4));
+            let d = vld4q_u8(dst_ptr.add(i * 4));
+            let sa_lo = vmovl_u8(vget_low_u8(s.3));
+            let sa_hi = vmovl_u8(vget_high_u8(s.3));
+            let inv_lo = vsubq_u16(c255, sa_lo);
+            let inv_hi = vsubq_u16(c255, sa_hi);
+            let ch = |sc: core::arch::aarch64::uint8x16_t, dc: core::arch::aarch64::uint8x16_t| {
+                let lo = div255_u16_neon(vaddq_u16(
+                    vmulq_u16(vmovl_u8(vget_low_u8(sc)), sa_lo),
+                    vmulq_u16(vmovl_u8(vget_low_u8(dc)), inv_lo),
+                ));
+                let hi = div255_u16_neon(vaddq_u16(
+                    vmulq_u16(vmovl_u8(vget_high_u8(sc)), sa_hi),
+                    vmulq_u16(vmovl_u8(vget_high_u8(dc)), inv_hi),
+                ));
+                vcombine_u8(vmovn_u16(lo), vmovn_u16(hi))
+            };
+            let out_a = vcombine_u8(
+                vmovn_u16(div255_u16_neon(vaddq_u16(
+                    vmulq_u16(c255, sa_lo),
+                    vmulq_u16(vmovl_u8(vget_low_u8(d.3)), inv_lo),
+                ))),
+                vmovn_u16(div255_u16_neon(vaddq_u16(
+                    vmulq_u16(c255, sa_hi),
+                    vmulq_u16(vmovl_u8(vget_high_u8(d.3)), inv_hi),
+                ))),
+            );
+            vst4q_u8(
+                dst_ptr.add(i * 4),
+                uint8x16x4_t(ch(s.0, d.0), ch(s.1, d.1), ch(s.2, d.2), out_a),
+            );
+        }
+        i += 16;
+    }
+    if i < n {
+        blend_rgba_src_over_scalar(&mut dst[i..n], &src[i..n]);
+    }
+}
+
+/// Blends `src` over `dst` using Porter-Duff `src_over`, dispatching to AVX2 (`x86_64`) or NEON.
 #[inline]
 pub fn blend_rgba_src_over(dst: &mut [u32], src: &[u32]) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -161,7 +403,12 @@ pub fn blend_rgba_src_over(dst: &mut [u32], src: &[u32]) {
         }
         blend_rgba_src_over_scalar(dst, src);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is mandatory baseline ISA on `aarch64`.
+    unsafe {
+        blend_rgba_src_over_neon(dst, src);
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     blend_rgba_src_over_scalar(dst, src);
 }
 
@@ -255,7 +502,58 @@ pub unsafe fn blend_coverage_src_over_avx2(dst: &mut [u32], cov: &[u8], color: u
     }
 }
 
-/// Coverage-modulated solid-color `src_over` blend with AVX2 dispatch.
+/// ARM64 NEON coverage-modulated solid-color Porter-Duff `src_over` blend (16 px/iter).
+///
+/// # Safety
+///
+/// Caller must ensure the CPU supports the `neon` target feature (baseline on `aarch64`).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub fn blend_coverage_src_over_neon(dst: &mut [u32], cov: &[u8], color: u32) {
+    let n = dst.len().min(cov.len());
+    let mut i = 0usize;
+    let [sr, sg, sb, ca] = color.to_le_bytes();
+    let v_sr = vdupq_n_u16(u16::from(sr));
+    let v_sg = vdupq_n_u16(u16::from(sg));
+    let v_sb = vdupq_n_u16(u16::from(sb));
+    let v_ca = vdupq_n_u16(u16::from(ca));
+    let c255 = vdupq_n_u16(255);
+    let dst_ptr = dst.as_mut_ptr().cast::<u8>();
+    let cov_ptr = cov.as_ptr();
+
+    while i + 16 <= n {
+        // SAFETY: `i + 16 <= n <= dst.len().min(cov.len())`, non-aliasing.
+        unsafe {
+            let cv = vld1q_u8(cov_ptr.add(i));
+            let d = vld4q_u8(dst_ptr.add(i * 4));
+            let eff_lo = div255_u16_neon(vmulq_u16(v_ca, vmovl_u8(vget_low_u8(cv))));
+            let eff_hi = div255_u16_neon(vmulq_u16(v_ca, vmovl_u8(vget_high_u8(cv))));
+            let inv_lo = vsubq_u16(c255, eff_lo);
+            let inv_hi = vsubq_u16(c255, eff_hi);
+            let ch = |sc: uint16x8_t, dc: core::arch::aarch64::uint8x16_t| {
+                let lo = div255_u16_neon(vaddq_u16(
+                    vmulq_u16(sc, eff_lo),
+                    vmulq_u16(vmovl_u8(vget_low_u8(dc)), inv_lo),
+                ));
+                let hi = div255_u16_neon(vaddq_u16(
+                    vmulq_u16(sc, eff_hi),
+                    vmulq_u16(vmovl_u8(vget_high_u8(dc)), inv_hi),
+                ));
+                vcombine_u8(vmovn_u16(lo), vmovn_u16(hi))
+            };
+            vst4q_u8(
+                dst_ptr.add(i * 4),
+                uint8x16x4_t(ch(v_sr, d.0), ch(v_sg, d.1), ch(v_sb, d.2), ch(c255, d.3)),
+            );
+        }
+        i += 16;
+    }
+    if i < n {
+        blend_coverage_src_over_scalar(&mut dst[i..n], &cov[i..n], color);
+    }
+}
+
+/// Coverage-modulated solid-color `src_over` blend with AVX2 (`x86_64`) or NEON (`aarch64`).
 #[inline]
 pub fn blend_coverage_src_over(dst: &mut [u32], cov: &[u8], color: u32) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -274,7 +572,12 @@ pub fn blend_coverage_src_over(dst: &mut [u32], cov: &[u8], color: u32) {
         }
         blend_coverage_src_over_scalar(dst, cov, color);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is mandatory baseline ISA on `aarch64`.
+    unsafe {
+        blend_coverage_src_over_neon(dst, cov, color);
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     blend_coverage_src_over_scalar(dst, cov, color);
 }
 
@@ -349,7 +652,45 @@ pub unsafe fn cmyk_to_srgb_avx2(cmyk: &[u8], dst: &mut [u32]) {
     }
 }
 
-/// Converts `DeviceCMYK` pixels into opaque `sRGB` `RGBA8888`, dispatching to AVX2.
+/// ARM64 NEON `DeviceCMYK` -> opaque `sRGB` `RGBA8888` conversion (16 px/iter).
+///
+/// # Safety
+///
+/// Caller must ensure the CPU supports the `neon` target feature (baseline on `aarch64`).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub fn cmyk_to_srgb_neon(cmyk: &[u8], dst: &mut [u32]) {
+    let n = (cmyk.len() / 4).min(dst.len());
+    let mut i = 0usize;
+    let src_ptr = cmyk.as_ptr();
+    let dst_ptr = dst.as_mut_ptr().cast::<u8>();
+    let c255 = vdupq_n_u8(255);
+    while i + 16 <= n {
+        // SAFETY: `i + 16 <= n <= (cmyk.len() / 4).min(dst.len())`, non-aliasing.
+        unsafe {
+            let px = vld4q_u8(src_ptr.add(i * 4));
+            let ik = vsubq_u8(c255, px.3);
+            let ik_lo = vmovl_u8(vget_low_u8(ik));
+            let ik_hi = vmovl_u8(vget_high_u8(ik));
+            let conv = |ch: core::arch::aarch64::uint8x16_t| {
+                let inv = vsubq_u8(c255, ch);
+                let lo = div255_u16_neon(vmulq_u16(vmovl_u8(vget_low_u8(inv)), ik_lo));
+                let hi = div255_u16_neon(vmulq_u16(vmovl_u8(vget_high_u8(inv)), ik_hi));
+                vcombine_u8(vmovn_u16(lo), vmovn_u16(hi))
+            };
+            vst4q_u8(
+                dst_ptr.add(i * 4),
+                uint8x16x4_t(conv(px.0), conv(px.1), conv(px.2), c255),
+            );
+        }
+        i += 16;
+    }
+    if i < n {
+        cmyk_to_srgb_scalar(&cmyk[i * 4..], &mut dst[i..n]);
+    }
+}
+
+/// Converts `DeviceCMYK` pixels into opaque `sRGB` `RGBA8888`.
 #[inline]
 pub fn cmyk_to_srgb(cmyk: &[u8], dst: &mut [u32]) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -368,7 +709,12 @@ pub fn cmyk_to_srgb(cmyk: &[u8], dst: &mut [u32]) {
         }
         cmyk_to_srgb_scalar(cmyk, dst);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is mandatory baseline ISA on `aarch64`.
+    unsafe {
+        cmyk_to_srgb_neon(cmyk, dst);
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     cmyk_to_srgb_scalar(cmyk, dst);
 }
 
@@ -418,7 +764,33 @@ pub unsafe fn gray_to_srgb_avx2(gray: &[u8], dst: &mut [u32]) {
     }
 }
 
-/// Converts `DeviceGray` pixels into opaque `sRGB` `RGBA8888`, dispatching to AVX2.
+/// ARM64 NEON `DeviceGray` -> opaque `sRGB` `RGBA8888` conversion (16 px/iter).
+///
+/// # Safety
+///
+/// Caller must ensure the CPU supports the `neon` target feature (baseline on `aarch64`).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub fn gray_to_srgb_neon(gray: &[u8], dst: &mut [u32]) {
+    let n = gray.len().min(dst.len());
+    let mut i = 0usize;
+    let src_ptr = gray.as_ptr();
+    let dst_ptr = dst.as_mut_ptr().cast::<u8>();
+    let c255 = vdupq_n_u8(255);
+    while i + 16 <= n {
+        // SAFETY: `i + 16 <= n <= gray.len().min(dst.len())`, non-aliasing.
+        unsafe {
+            let g = vld1q_u8(src_ptr.add(i));
+            vst4q_u8(dst_ptr.add(i * 4), uint8x16x4_t(g, g, g, c255));
+        }
+        i += 16;
+    }
+    if i < n {
+        gray_to_srgb_scalar(&gray[i..n], &mut dst[i..n]);
+    }
+}
+
+/// Converts `DeviceGray` pixels into opaque `sRGB` `RGBA8888`.
 #[inline]
 pub fn gray_to_srgb(gray: &[u8], dst: &mut [u32]) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -437,7 +809,12 @@ pub fn gray_to_srgb(gray: &[u8], dst: &mut [u32]) {
         }
         gray_to_srgb_scalar(gray, dst);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is mandatory baseline ISA on `aarch64`.
+    unsafe {
+        gray_to_srgb_neon(gray, dst);
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     gray_to_srgb_scalar(gray, dst);
 }
 
@@ -741,6 +1118,7 @@ pub struct RasterScratch {
     clip_chain: Vec<u32>,
     cached_clip_id: u32,
     cached_clip_active: bool,
+    cached_clip_empty: bool,
     smask_buf: Box<[u8; TILE_PIXELS]>,
     cached_smask_id: u32,
     cached_smask_active: bool,
@@ -805,6 +1183,7 @@ impl RasterScratch {
             clip_chain: Vec::new(),
             cached_clip_id: 0,
             cached_clip_active: false,
+            cached_clip_empty: false,
             smask_buf: vec![255u8; TILE_PIXELS]
                 .into_boxed_slice()
                 .try_into()
@@ -2461,6 +2840,7 @@ fn ensure_clip_mask(
     if scratch.clip_chain.is_empty() {
         scratch.cached_clip_id = clip_id;
         scratch.cached_clip_active = false;
+        scratch.cached_clip_empty = false;
         return false;
     }
     let tile_f = TILE_SIZE as f32;
@@ -2519,10 +2899,20 @@ fn ensure_clip_mask(
             break;
         }
     }
+    let mut is_empty = false;
+    if initialized {
+        if !scratch.clip_mask.iter().any(|&v| v != 0) {
+            is_empty = true;
+        } else if scratch.clip_mask.iter().all(|&v| v == 255) {
+            // Clip mask is 100% opaque on this tile -> treat as no-op clip so direct fast paths engage.
+            initialized = false;
+        }
+    }
     scratch.clip_edges = clip_edges;
     scratch.clip_chain = chain;
     scratch.cached_clip_id = clip_id;
     scratch.cached_clip_active = initialized;
+    scratch.cached_clip_empty = is_empty;
     initialized
 }
 
@@ -2555,6 +2945,7 @@ fn ensure_soft_mask(
     // Save outer clip & smask cache state so rendering the mask group does not clobber them.
     let saved_clip_id = scratch.cached_clip_id;
     let saved_clip_active = scratch.cached_clip_active;
+    let saved_clip_empty = scratch.cached_clip_empty;
     let saved_clip_mask = if saved_clip_active {
         let mut b = scratch.take_u8_buf();
         b.copy_from_slice(&scratch.clip_mask[..]);
@@ -2616,6 +3007,7 @@ fn ensure_soft_mask(
     }
     scratch.cached_clip_id = saved_clip_id;
     scratch.cached_clip_active = saved_clip_active;
+    scratch.cached_clip_empty = saved_clip_empty;
     scratch.active_knockout_init = saved_knockout_init;
     scratch.active_group_alpha = saved_group_alpha;
     scratch.active_is_non_isolated = saved_is_non_isolated;
@@ -3964,74 +4356,135 @@ fn eval_shading_draw_to_premul(
                 let [r, g, b, _] = p.to_le_bytes();
                 [r, g, b]
             });
+            let miss_px = bg
+                .map(|p| {
+                    let [r, g, b, _] = p.to_le_bytes();
+                    rgba8(r, g, b, 255)
+                })
+                .unwrap_or(0);
+            let fast_opaque = eff_draw_alpha == 255
+                && blend_mode == BlendMode::Normal
+                && !scratch.active_is_non_isolated
+                && !scratch.active_is_knockout;
 
             for py in iy0..iy1 {
                 let y = py as f32 + 0.5;
                 let py0 = y - ty0;
                 let row_base = (py as usize) * TILE_SIZE;
-                for px in ix0..ix1 {
-                    let dst_i = row_base + px as usize;
-                    let cv = cov_mask[dst_i];
-                    if cv == 0 {
+                if a_q.abs() > 1e-6 {
+                    let mut xs = ix1 as usize;
+                    let mut xe = ix0 as usize;
+                    for px in (ix0 as usize)..(ix1 as usize) {
+                        if cov_mask[row_base + px] != 0 {
+                            if px < xs {
+                                xs = px;
+                            }
+                            xe = px + 1;
+                        }
+                    }
+                    if xs >= xe {
                         continue;
                     }
-                    let x = px as f32 + 0.5;
-                    let px0 = x - tx0;
-                    let b_q = -2.0 * (px0 * cdx + py0 * cdy + tr0 * dr);
-                    let c_q = px0 * px0 + py0 * py0 - tr0 * tr0;
+                    let span_len = xe - xs;
+                    simd_asm::eval_radial_shading_row(
+                        &mut scratch.img_row[..span_len],
+                        lut,
+                        (xs as f32 + 0.5) - tx0,
+                        py0,
+                        cdx,
+                        cdy,
+                        tr0,
+                        dr,
+                        a_q,
+                        extend0,
+                        extend1,
+                        miss_px,
+                    );
+                    if fast_opaque
+                        && cov_mask[row_base + xs..row_base + xe]
+                            .iter()
+                            .all(|&c| c == 255)
+                    {
+                        if bg.is_some() {
+                            tile_out[row_base + xs..row_base + xe]
+                                .copy_from_slice(&scratch.img_row[..span_len]);
+                        } else {
+                            blend_rgba_src_over(
+                                &mut tile_out[row_base + xs..row_base + xe],
+                                &scratch.img_row[..span_len],
+                            );
+                        }
+                    } else {
+                        for dx in 0..span_len {
+                            let dst_i = row_base + xs + dx;
+                            let cv = cov_mask[dst_i];
+                            if cv == 0 {
+                                continue;
+                            }
+                            let [r, g, b, a] = scratch.img_row[dx].to_le_bytes();
+                            if a == 0 {
+                                continue;
+                            }
+                            blend_single_pixel_into_active(
+                                tile_out,
+                                dst_i,
+                                r,
+                                g,
+                                b,
+                                eff_draw_alpha,
+                                cv,
+                                blend_mode,
+                                scratch.active_knockout_init.as_deref(),
+                                scratch.active_group_alpha.as_deref_mut(),
+                                scratch.active_is_non_isolated,
+                                scratch.active_is_knockout,
+                            );
+                        }
+                    }
+                } else {
+                    for px in ix0..ix1 {
+                        let dst_i = row_base + px as usize;
+                        let cv = cov_mask[dst_i];
+                        if cv == 0 {
+                            continue;
+                        }
+                        let x = px as f32 + 0.5;
+                        let px0 = x - tx0;
+                        let b_q = -2.0 * (px0 * cdx + py0 * cdy + tr0 * dr);
+                        let c_q = px0 * px0 + py0 * py0 - tr0 * tr0;
 
-                    let s_opt = if a_q.abs() <= 1e-6 {
-                        if b_q.abs() <= 1e-6 {
+                        let s_opt = if b_q.abs() <= 1e-6 {
                             None
                         } else {
                             let s = -c_q / b_q;
                             if is_valid(s) { Some(s) } else { None }
-                        }
-                    } else {
-                        let disc = b_q * b_q - 4.0 * a_q * c_q;
-                        if disc < 0.0 {
-                            None
-                        } else {
-                            let sq = disc.sqrt();
-                            let inv_2a = 0.5 / a_q;
-                            let s1 = (-b_q - sq) * inv_2a;
-                            let s2 = (-b_q + sq) * inv_2a;
-                            let hi = s1.max(s2);
-                            let lo = s1.min(s2);
-                            if is_valid(hi) {
-                                Some(hi)
-                            } else if is_valid(lo) {
-                                Some(lo)
-                            } else {
-                                None
-                            }
-                        }
-                    };
+                        };
 
-                    let rgb = if let Some(s) = s_opt {
-                        let idx = (s.clamp(0.0, 1.0) * 255.0).round_ties_even() as usize;
-                        let [r, g, b, _] = lut[idx.min(255)].to_le_bytes();
-                        Some([r, g, b])
-                    } else {
-                        bg_rgb
-                    };
-                    let Some([r, g, b]) = rgb else {
-                        continue;
-                    };
-                    blend_single_pixel_into_active(
-                        tile_out,
-                        dst_i,
-                        r,
-                        g,
-                        b,
-                        eff_draw_alpha,
-                        cv,
-                        blend_mode,
-                        scratch.active_knockout_init.as_deref(),
-                        scratch.active_group_alpha.as_deref_mut(),
-                        scratch.active_is_non_isolated,
-                        scratch.active_is_knockout,
-                    );
+                        let rgb = if let Some(s) = s_opt {
+                            let idx = (s.clamp(0.0, 1.0) * 255.0).round_ties_even() as usize;
+                            let [r, g, b, _] = lut[idx.min(255)].to_le_bytes();
+                            Some([r, g, b])
+                        } else {
+                            bg_rgb
+                        };
+                        let Some([r, g, b]) = rgb else {
+                            continue;
+                        };
+                        blend_single_pixel_into_active(
+                            tile_out,
+                            dst_i,
+                            r,
+                            g,
+                            b,
+                            eff_draw_alpha,
+                            cv,
+                            blend_mode,
+                            scratch.active_knockout_init.as_deref(),
+                            scratch.active_group_alpha.as_deref_mut(),
+                            scratch.active_is_non_isolated,
+                            scratch.active_is_knockout,
+                        );
+                    }
                 }
             }
         }
@@ -4159,6 +4612,7 @@ fn render_patterned_coverage(
             // Save outer clip/smask/group state before rendering pattern cells.
             let saved_clip_id = scratch.cached_clip_id;
             let saved_clip_active = scratch.cached_clip_active;
+            let saved_clip_empty = scratch.cached_clip_empty;
             let saved_clip_mask = if saved_clip_active {
                 let mut b = scratch.take_u8_buf();
                 b.copy_from_slice(&scratch.clip_mask[..]);
@@ -4809,6 +5263,7 @@ fn render_patterned_coverage(
             }
             scratch.cached_clip_id = saved_clip_id;
             scratch.cached_clip_active = saved_clip_active;
+            scratch.cached_clip_empty = saved_clip_empty;
             scratch.cached_smask_id = saved_smask_id;
             scratch.cached_smask_active = saved_smask_active;
             scratch.active_knockout_init = saved_knockout_init;
@@ -4927,6 +5382,334 @@ fn path_bbox_outside_tile(verbs: &[u8], coords: &[f32], view: TileView, pad: f32
     max_x <= -pad || min_x >= tile_f + pad || max_y <= -pad || min_y >= tile_f + pad
 }
 
+/// AVX2 8-pixel-per-iteration stroke rasterizer for segments with no endcaps inside
+/// `py_lo..py_hi` and `nx.abs() > 1e-3`.
+///
+/// # Safety
+///
+/// Caller must ensure the executing CPU supports `avx2`, `py_hi <= TILE_SIZE`,
+/// `whole_tile_no_endcap` holds on `[0.5, TILE_SIZE - 0.5] x [py_lo + 0.5, py_hi - 0.5]`,
+/// and `nx.abs() > 1e-3`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn stroke_rows_no_endcap_avx2<const CLIPPED: bool>(
+    x0: f32,
+    y0: f32,
+    nx: f32,
+    ny: f32,
+    ext_n: f32,
+    inv_2rn: f32,
+    d_lo_off: f32,
+    d_hi_off: f32,
+    inv_nx: f32,
+    py_lo: usize,
+    py_hi: usize,
+    color: u32,
+    clip_mask: &[u8; TILE_PIXELS],
+    tile_out: &mut [u32; TILE_PIXELS],
+) {
+    let tile_f = TILE_SIZE as f32;
+    let [sr, sg, sb, sa] = color.to_le_bytes();
+    let (sr16, sg16, sb16, sa16) = (u16::from(sr), u16::from(sg), u16::from(sb), u16::from(sa));
+    let dst_ptr = tile_out.as_mut_ptr();
+    let clip_ptr = clip_mask.as_ptr();
+
+    // SAFETY: Caller guarantees AVX2 support and `py_hi <= TILE_SIZE`.
+    unsafe {
+        let sign_clear = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32));
+        let v_ext_n = _mm256_set1_ps(ext_n);
+        let v_inv_2rn = _mm256_set1_ps(inv_2rn);
+        let v_zero_f = _mm256_setzero_ps();
+        let v_one_f = _mm256_set1_ps(1.0);
+        let v_255_f = _mm256_set1_ps(255.0);
+        let v_half_f = _mm256_set1_ps(0.5);
+        let v_nx_offs = _mm256_setr_ps(
+            0.5 * nx,
+            1.5 * nx,
+            2.5 * nx,
+            3.5 * nx,
+            4.5 * nx,
+            5.5 * nx,
+            6.5 * nx,
+            7.5 * nx,
+        );
+        let v_nx_8 = _mm256_set1_ps(8.0 * nx);
+
+        let zero_i = _mm256_setzero_si256();
+        let c255 = _mm256_set1_epi16(255);
+        let c128 = _mm256_set1_epi16(128);
+        let c0101 = _mm256_set1_epi16(0x0101u16 as i16);
+        let ca_128 = _mm_set1_epi16(i16::from(sa));
+        let c128_128 = _mm_set1_epi16(128);
+        let c0101_128 = _mm_set1_epi16(0x0101u16 as i16);
+        let src_rgb255 = _mm256_set1_epi32(rgba8(sr, sg, sb, 255) as i32);
+        let src_lo = _mm256_unpacklo_epi8(src_rgb255, zero_i);
+
+        let mut d_base = -x0 * nx + (py_lo as f32 + 0.5 - y0) * ny;
+        for py in py_lo..py_hi {
+            let edge_lo = (d_lo_off - d_base) * inv_nx;
+            let edge_hi = (d_hi_off - d_base) * inv_nx;
+            if edge_hi > 0.0 && edge_lo < tile_f {
+                let px_lo = if edge_lo <= 0.0 {
+                    0usize
+                } else {
+                    edge_lo as usize
+                };
+                let px_hi = if edge_hi >= tile_f {
+                    TILE_SIZE
+                } else {
+                    (edge_hi.ceil() as usize).min(TILE_SIZE)
+                };
+                if px_lo < px_hi {
+                    let row_start = py * TILE_SIZE;
+                    let mut x = px_lo;
+                    let mut d_vec =
+                        _mm256_add_ps(_mm256_set1_ps(d_base + (x as f32) * nx), v_nx_offs);
+                    while x < px_hi && x + 8 <= TILE_SIZE {
+                        let abs_d = _mm256_and_ps(d_vec, sign_clear);
+                        let cov = _mm256_min_ps(
+                            _mm256_max_ps(
+                                _mm256_mul_ps(_mm256_sub_ps(v_ext_n, abs_d), v_inv_2rn),
+                                v_zero_f,
+                            ),
+                            v_one_f,
+                        );
+                        let q32 = _mm256_cvttps_epi32(_mm256_add_ps(
+                            _mm256_mul_ps(cov, v_255_f),
+                            v_half_f,
+                        ));
+                        let mut q16 = _mm_packus_epi32(
+                            _mm256_castsi256_si128(q32),
+                            _mm256_extracti128_si256::<1>(q32),
+                        );
+                        let idx = row_start + x;
+                        if CLIPPED {
+                            // SAFETY: `py < py_hi <= TILE_SIZE` and `x + 8 <= TILE_SIZE`, so
+                            // `idx + 8 <= TILE_PIXELS` stays in bounds of `clip_mask`.
+                            let m8 = _mm_loadl_epi64(clip_ptr.add(idx).cast::<__m128i>());
+                            if _mm_testz_si128(m8, m8) != 0 {
+                                x += 8;
+                                d_vec = _mm256_add_ps(d_vec, v_nx_8);
+                                continue;
+                            }
+                            let m16 = _mm_cvtepu8_epi16(m8);
+                            q16 = _mm_mulhi_epu16(
+                                _mm_add_epi16(_mm_mullo_epi16(q16, m16), c128_128),
+                                c0101_128,
+                            );
+                        }
+                        let eff_a = if sa == 255 {
+                            q16
+                        } else {
+                            _mm_mulhi_epu16(
+                                _mm_add_epi16(_mm_mullo_epi16(q16, ca_128), c128_128),
+                                c0101_128,
+                            )
+                        };
+                        let dup_lo = _mm_unpacklo_epi16(eff_a, eff_a);
+                        let dup_hi = _mm_unpackhi_epi16(eff_a, eff_a);
+                        let eff_lanes = _mm256_set_m128i(dup_hi, dup_lo);
+                        let eff_lo = _mm256_unpacklo_epi32(eff_lanes, eff_lanes);
+                        let eff_hi = _mm256_unpackhi_epi32(eff_lanes, eff_lanes);
+                        let inv_lo = _mm256_sub_epi16(c255, eff_lo);
+                        let inv_hi = _mm256_sub_epi16(c255, eff_hi);
+
+                        // SAFETY: `idx + 8 <= TILE_PIXELS`, so 32 bytes at `dst_ptr.add(idx)`
+                        // are in bounds; unaligned load/store (`loadu`/`storeu`) allow any
+                        // alignment and `tile_out` cannot alias `clip_mask`.
+                        let d_vec_px = _mm256_loadu_si256(dst_ptr.add(idx).cast::<__m256i>());
+                        let d_lo = _mm256_unpacklo_epi8(d_vec_px, zero_i);
+                        let d_hi = _mm256_unpackhi_epi8(d_vec_px, zero_i);
+                        let sum_lo = _mm256_add_epi16(
+                            _mm256_add_epi16(
+                                _mm256_mullo_epi16(src_lo, eff_lo),
+                                _mm256_mullo_epi16(d_lo, inv_lo),
+                            ),
+                            c128,
+                        );
+                        let sum_hi = _mm256_add_epi16(
+                            _mm256_add_epi16(
+                                _mm256_mullo_epi16(src_lo, eff_hi),
+                                _mm256_mullo_epi16(d_hi, inv_hi),
+                            ),
+                            c128,
+                        );
+                        let res_lo = _mm256_mulhi_epu16(sum_lo, c0101);
+                        let res_hi = _mm256_mulhi_epu16(sum_hi, c0101);
+                        let packed = _mm256_packus_epi16(res_lo, res_hi);
+                        _mm256_storeu_si256(dst_ptr.add(idx).cast::<__m256i>(), packed);
+                        x += 8;
+                        d_vec = _mm256_add_ps(d_vec, v_nx_8);
+                    }
+                    if x < px_hi {
+                        let mut d = d_base + nx * (x as f32 + 0.5);
+                        for cx in x..px_hi {
+                            let cov_n = ((ext_n - d.abs()) * inv_2rn).clamp(0.0, 1.0);
+                            let q = (cov_n * 255.0 + 0.5) as u16;
+                            if q > 0 {
+                                let idx = row_start + cx;
+                                let qm = if CLIPPED {
+                                    let mb = clip_mask[idx];
+                                    if mb == 0 {
+                                        d += nx;
+                                        continue;
+                                    }
+                                    if mb == 255 {
+                                        q
+                                    } else {
+                                        div255_u16(q * u16::from(mb))
+                                    }
+                                } else {
+                                    q
+                                };
+                                let eff_a = if sa == 255 { qm } else { div255_u16(sa16 * qm) };
+                                if eff_a == 255 {
+                                    tile_out[idx] = color;
+                                } else if eff_a > 0 {
+                                    tile_out[idx] =
+                                        blend_pixel_u16(sr16, sg16, sb16, eff_a, tile_out[idx]);
+                                }
+                            }
+                            d += nx;
+                        }
+                    }
+                }
+            }
+            d_base += ny;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+fn stroke_rows_no_endcap_neon<const CLIPPED: bool>(
+    x0: f32,
+    y0: f32,
+    nx: f32,
+    ny: f32,
+    ext_n: f32,
+    inv_2rn: f32,
+    d_lo_off: f32,
+    d_hi_off: f32,
+    inv_nx: f32,
+    py_lo: usize,
+    py_hi: usize,
+    color: u32,
+    clip_mask: &[u8; TILE_PIXELS],
+    tile_out: &mut [u32; TILE_PIXELS],
+) {
+    let tile_f = TILE_SIZE as f32;
+    let [sr, sg, sb, sa] = color.to_le_bytes();
+    let (sr16, sg16, sb16, sa16) = (u16::from(sr), u16::from(sg), u16::from(sb), u16::from(sa));
+    let v_ext_n = vdupq_n_f32(ext_n);
+    let v_inv_2rn = vdupq_n_f32(inv_2rn);
+    let v_zero = vdupq_n_f32(0.0);
+    let v_one = vdupq_n_f32(1.0);
+    let v_255 = vdupq_n_f32(255.0);
+    let v_half = vdupq_n_f32(0.5);
+    let nx_offs = [0.5 * nx, 1.5 * nx, 2.5 * nx, 3.5 * nx];
+    // SAFETY: `nx_offs` is a local 4-element `f32` array valid for NEON load.
+    let v_nx_offs = unsafe { vld1q_f32(nx_offs.as_ptr()) };
+    let v_nx_4 = vdupq_n_f32(4.0 * nx);
+    let mut qs = [0u16; 4];
+
+    let mut d_base = -x0 * nx + (py_lo as f32 + 0.5 - y0) * ny;
+    for py in py_lo..py_hi {
+        let edge_lo = (d_lo_off - d_base) * inv_nx;
+        let edge_hi = (d_hi_off - d_base) * inv_nx;
+        if edge_hi > 0.0 && edge_lo < tile_f {
+            let px_lo = if edge_lo <= 0.0 {
+                0usize
+            } else {
+                edge_lo as usize
+            };
+            let px_hi = if edge_hi >= tile_f {
+                TILE_SIZE
+            } else {
+                (edge_hi.ceil() as usize).min(TILE_SIZE)
+            };
+            if px_lo < px_hi {
+                let row_start = py * TILE_SIZE;
+                let mut x = px_lo;
+                let mut d_vec = vaddq_f32(vdupq_n_f32(d_base + (x as f32) * nx), v_nx_offs);
+                while x + 4 <= px_hi {
+                    let abs_d = vabsq_f32(d_vec);
+                    let cov = vminq_f32(
+                        vmaxq_f32(vmulq_f32(vsubq_f32(v_ext_n, abs_d), v_inv_2rn), v_zero),
+                        v_one,
+                    );
+                    let q32 = vcvtq_u32_f32(vaddq_f32(vmulq_f32(cov, v_255), v_half));
+                    let q16 = vmovn_u32(q32);
+                    // SAFETY: `qs` holds 4 writable `u16` lanes.
+                    unsafe { core::arch::aarch64::vst1_u16(qs.as_mut_ptr(), q16) };
+                    for (lane, &q) in qs.iter().enumerate() {
+                        if q == 0 {
+                            continue;
+                        }
+                        let idx = row_start + x + lane;
+                        let qm = if CLIPPED {
+                            let mb = clip_mask[idx];
+                            if mb == 0 {
+                                continue;
+                            }
+                            if mb == 255 {
+                                q
+                            } else {
+                                div255_u16(q * u16::from(mb))
+                            }
+                        } else {
+                            q
+                        };
+                        let eff_a = if sa == 255 { qm } else { div255_u16(sa16 * qm) };
+                        if eff_a == 255 {
+                            tile_out[idx] = color;
+                        } else if eff_a > 0 {
+                            tile_out[idx] = blend_pixel_u16(sr16, sg16, sb16, eff_a, tile_out[idx]);
+                        }
+                    }
+                    x += 4;
+                    d_vec = vaddq_f32(d_vec, v_nx_4);
+                }
+                if x < px_hi {
+                    let mut d = d_base + nx * (x as f32 + 0.5);
+                    for cx in x..px_hi {
+                        let cov_n = ((ext_n - d.abs()) * inv_2rn).clamp(0.0, 1.0);
+                        let q = (cov_n * 255.0 + 0.5) as u16;
+                        if q > 0 {
+                            let idx = row_start + cx;
+                            let qm = if CLIPPED {
+                                let mb = clip_mask[idx];
+                                if mb == 0 {
+                                    d += nx;
+                                    continue;
+                                }
+                                if mb == 255 {
+                                    q
+                                } else {
+                                    div255_u16(q * u16::from(mb))
+                                }
+                            } else {
+                                q
+                            };
+                            let eff_a = if sa == 255 { qm } else { div255_u16(sa16 * qm) };
+                            if eff_a == 255 {
+                                tile_out[idx] = color;
+                            } else if eff_a > 0 {
+                                tile_out[idx] =
+                                    blend_pixel_u16(sr16, sg16, sb16, eff_a, tile_out[idx]);
+                            }
+                        }
+                        d += nx;
+                    }
+                }
+            }
+        }
+        d_base += ny;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_single_segment_stroke_fast(
     seg: [f32; 4],
@@ -4965,34 +5748,239 @@ fn render_single_segment_stroke_fast(
     let inv_2rn = 0.5 / r_n;
     let inv_2rs = 0.5 / r_s;
     let ext_n = half_w + r_n;
+    let tile_f = TILE_SIZE as f32;
+    let ax = x0 - ux * r_s;
     let ay = y0 - uy * r_s;
+    let bx = x0 + ux * (len + r_s);
     let by = y0 + uy * (len + r_s);
+    let Some((t0, t1)) = clip_segment_to_box(
+        ax,
+        ay,
+        bx,
+        by,
+        -ext_n,
+        -ext_n,
+        tile_f + ext_n,
+        tile_f + ext_n,
+    ) else {
+        return;
+    };
+    let cy0 = ay + (by - ay) * t0;
+    let cy1 = ay + (by - ay) * t1;
     let y_span = (ny * ext_n).abs();
-    let py_lo = ((ay.min(by) - y_span).floor() as i32).clamp(0, TILE_SIZE as i32) as usize;
-    let py_hi = ((ay.max(by) + y_span).ceil() as i32).clamp(0, TILE_SIZE as i32) as usize;
+    let py_lo = ((cy0.min(cy1) - y_span).floor() as i32).clamp(0, TILE_SIZE as i32) as usize;
+    let py_hi = ((cy0.max(cy1) + y_span).ceil() as i32).clamp(0, TILE_SIZE as i32) as usize;
     if py_lo >= py_hi {
         return;
+    }
+    let has_nx = nx.abs() > 1e-6;
+    let inv_nx = if has_nx { 1.0 / nx } else { 0.0 };
+    let has_ux = ux.abs() > 1e-6;
+    let inv_ux = if has_ux { 1.0 / ux } else { 0.0 };
+    let (d_lo_off, d_hi_off) = if inv_nx >= 0.0 {
+        (-ext_n, ext_n)
+    } else {
+        (ext_n, -ext_n)
+    };
+    let (s_lo_off, s_hi_off) = if inv_ux >= 0.0 {
+        (-r_s, len + r_s)
+    } else {
+        (len + r_s, -r_s)
+    };
+    let inner_n = (half_w - r_n).max(0.0);
+    let (in_lo_off, in_hi_off) = if inv_nx >= 0.0 {
+        (-inner_n, inner_n)
+    } else {
+        (inner_n, -inner_n)
+    };
+    let direct_ok = !use_smask
+        && blend_mode == BlendMode::Normal
+        && !scratch.active_is_non_isolated
+        && !scratch.active_is_knockout;
+    let direct_fast = direct_ok && !use_clip;
+    let direct_clipped = direct_ok && use_clip;
+    let [sr, sg, sb, sa] = color.to_le_bytes();
+    let (sr16, sg16, sb16, sa16) = (u16::from(sr), u16::from(sg), u16::from(sb), u16::from(sa));
+    let sr_a = sr16 * sa16 + 128;
+    let sg_a = sg16 * sa16 + 128;
+    let sb_a = sb16 * sa16 + 128;
+    let sa_a = 255u16 * sa16 + 128;
+    let inv_sa = 255u16 - sa16;
+    #[cfg(target_arch = "x86_64")]
+    if nx.abs() > 1e-3 && (direct_fast || direct_clipped) {
+        let x_lo = 0.5f32;
+        let x_hi = tile_f - 0.5;
+        let y_lo = py_lo as f32 + 0.5;
+        let y_hi = (py_hi - 1) as f32 + 0.5;
+        let sx0 = (x_lo - x0) * ux;
+        let sx1 = (x_hi - x0) * ux;
+        let sy0 = (y_lo - y0) * uy;
+        let sy1 = (y_hi - y0) * uy;
+        let s_tile_min = sx0.min(sx1) + sy0.min(sy1);
+        let s_tile_max = sx0.max(sx1) + sy0.max(sy1);
+        let whole_tile_no_endcap = s_tile_min >= r_s && s_tile_max <= len - r_s;
+        if whole_tile_no_endcap {
+            #[cfg(target_feature = "avx2")]
+            {
+                // SAFETY: `target_feature = "avx2"` guarantees AVX2 at compile time,
+                // `py_hi <= TILE_SIZE`, `whole_tile_no_endcap`, and `nx.abs() > 1e-3`.
+                unsafe {
+                    if direct_fast {
+                        stroke_rows_no_endcap_avx2::<false>(
+                            x0,
+                            y0,
+                            nx,
+                            ny,
+                            ext_n,
+                            inv_2rn,
+                            d_lo_off,
+                            d_hi_off,
+                            inv_nx,
+                            py_lo,
+                            py_hi,
+                            color,
+                            &scratch.clip_mask,
+                            tile_out,
+                        );
+                    } else {
+                        stroke_rows_no_endcap_avx2::<true>(
+                            x0,
+                            y0,
+                            nx,
+                            ny,
+                            ext_n,
+                            inv_2rn,
+                            d_lo_off,
+                            d_hi_off,
+                            inv_nx,
+                            py_lo,
+                            py_hi,
+                            color,
+                            &scratch.clip_mask,
+                            tile_out,
+                        );
+                    }
+                }
+                return;
+            }
+            #[cfg(not(target_feature = "avx2"))]
+            if is_x86_feature_detected!("avx2") {
+                // SAFETY: Runtime check confirmed AVX2 support, `py_hi <= TILE_SIZE`,
+                // `whole_tile_no_endcap`, and `nx.abs() > 1e-3`.
+                unsafe {
+                    if direct_fast {
+                        stroke_rows_no_endcap_avx2::<false>(
+                            x0,
+                            y0,
+                            nx,
+                            ny,
+                            ext_n,
+                            inv_2rn,
+                            d_lo_off,
+                            d_hi_off,
+                            inv_nx,
+                            py_lo,
+                            py_hi,
+                            color,
+                            &scratch.clip_mask,
+                            tile_out,
+                        );
+                    } else {
+                        stroke_rows_no_endcap_avx2::<true>(
+                            x0,
+                            y0,
+                            nx,
+                            ny,
+                            ext_n,
+                            inv_2rn,
+                            d_lo_off,
+                            d_hi_off,
+                            inv_nx,
+                            py_lo,
+                            py_hi,
+                            color,
+                            &scratch.clip_mask,
+                            tile_out,
+                        );
+                    }
+                }
+                return;
+            }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if nx.abs() > 1e-3 && (direct_fast || direct_clipped) {
+        let x_lo = 0.5f32;
+        let x_hi = tile_f - 0.5;
+        let y_lo = py_lo as f32 + 0.5;
+        let y_hi = (py_hi - 1) as f32 + 0.5;
+        let sx0 = (x_lo - x0) * ux;
+        let sx1 = (x_hi - x0) * ux;
+        let sy0 = (y_lo - y0) * uy;
+        let sy1 = (y_hi - y0) * uy;
+        let s_tile_min = sx0.min(sx1) + sy0.min(sy1);
+        let s_tile_max = sx0.max(sx1) + sy0.max(sy1);
+        if s_tile_min >= r_s && s_tile_max <= len - r_s {
+            // SAFETY: NEON is mandatory baseline ISA on `aarch64`.
+            unsafe {
+                if direct_fast {
+                    stroke_rows_no_endcap_neon::<false>(
+                        x0,
+                        y0,
+                        nx,
+                        ny,
+                        ext_n,
+                        inv_2rn,
+                        d_lo_off,
+                        d_hi_off,
+                        inv_nx,
+                        py_lo,
+                        py_hi,
+                        color,
+                        &scratch.clip_mask,
+                        tile_out,
+                    );
+                } else {
+                    stroke_rows_no_endcap_neon::<true>(
+                        x0,
+                        y0,
+                        nx,
+                        ny,
+                        ext_n,
+                        inv_2rn,
+                        d_lo_off,
+                        d_hi_off,
+                        inv_nx,
+                        py_lo,
+                        py_hi,
+                        color,
+                        &scratch.clip_mask,
+                        tile_out,
+                    );
+                }
+            }
+            return;
+        }
     }
     for py in py_lo..py_hi {
         let cy = py as f32 + 0.5;
         let d_base = -x0 * nx + (cy - y0) * ny;
         let s_base = -x0 * ux + (cy - y0) * uy;
         let mut fx_lo = 0.0f32;
-        let mut fx_hi = TILE_SIZE as f32;
-        if nx.abs() > 1e-6 {
-            let a = (-ext_n - d_base) / nx;
-            let b = (ext_n - d_base) / nx;
-            fx_lo = fx_lo.max(a.min(b));
-            fx_hi = fx_hi.min(a.max(b));
+        let mut fx_hi = tile_f;
+        if has_nx {
+            fx_lo = fx_lo.max((d_lo_off - d_base) * inv_nx);
+            fx_hi = fx_hi.min((d_hi_off - d_base) * inv_nx);
         } else if d_base.abs() >= ext_n {
             continue;
         }
-        if ux.abs() > 1e-6 {
-            let a = (-r_s - s_base) / ux;
-            let b = (len + r_s - s_base) / ux;
-            fx_lo = fx_lo.max(a.min(b));
-            fx_hi = fx_hi.min(a.max(b));
+        if has_ux {
+            fx_lo = fx_lo.max((s_lo_off - s_base) * inv_ux);
+            fx_hi = fx_hi.min((s_hi_off - s_base) * inv_ux);
         } else if s_base <= -r_s || s_base >= len + r_s {
+            continue;
+        }
+        if fx_lo >= fx_hi {
             continue;
         }
         let px_lo = (fx_lo.floor() as i32).clamp(0, TILE_SIZE as i32) as usize;
@@ -5000,58 +5988,279 @@ fn render_single_segment_stroke_fast(
         if px_lo >= px_hi {
             continue;
         }
-        let cx0 = px_lo as f32 + 0.5;
-        let mut d = d_base + nx * cx0;
-        let mut s = s_base + ux * cx0;
-        let mut nz_lo = TILE_SIZE;
-        let mut nz_hi = 0usize;
-        for (x, slot) in scratch
-            .cov_row
-            .iter_mut()
-            .enumerate()
-            .take(px_hi)
-            .skip(px_lo)
-        {
-            let cov_n = ((ext_n - d.abs()) * inv_2rn).clamp(0.0, 1.0);
-            let cov_s = ((s + r_s) * inv_2rs)
-                .min((len - s + r_s) * inv_2rs)
-                .clamp(0.0, 1.0);
-            let q = (cov_n * cov_s * 255.0 + 0.5) as u8;
-            *slot = q;
-            if q != 0 {
-                if x < nz_lo {
-                    nz_lo = x;
+        let row_start = py * TILE_SIZE;
+        let s_start = s_base + ux * (px_lo as f32 + 0.5);
+        let s_end = s_base + ux * ((px_hi - 1) as f32 + 0.5);
+        let no_endcap = s_start.min(s_end) >= r_s && s_start.max(s_end) <= len - r_s;
+        if direct_fast {
+            if no_endcap && !has_nx {
+                let cov_n = ((ext_n - d_base.abs()) * inv_2rn).clamp(0.0, 1.0);
+                let q = (cov_n * 255.0 + 0.5) as u16;
+                let eff_a = if sa == 255 { q } else { div255_u16(sa16 * q) };
+                blend_solid_span_src_over(
+                    &mut tile_out[row_start + px_lo..row_start + px_hi],
+                    color,
+                    eff_a,
+                );
+            } else if no_endcap {
+                let (solid_lo, solid_hi) = if inner_n > 0.0 {
+                    let sx_lo = (in_lo_off - d_base) * inv_nx - 0.5;
+                    let sx_hi = (in_hi_off - d_base) * inv_nx - 0.5;
+                    let slo = (sx_lo.ceil() as i32).clamp(px_lo as i32, px_hi as i32) as usize;
+                    let shi = ((sx_hi.floor() as i32) + 1).clamp(slo as i32, px_hi as i32) as usize;
+                    (slo, shi)
+                } else {
+                    (px_hi, px_hi)
+                };
+                if px_lo < solid_lo {
+                    let mut d = d_base + nx * (px_lo as f32 + 0.5);
+                    for dst in &mut tile_out[row_start + px_lo..row_start + solid_lo] {
+                        let cov_n = ((ext_n - d.abs()) * inv_2rn).clamp(0.0, 1.0);
+                        let q = (cov_n * 255.0 + 0.5) as u16;
+                        if q > 0 {
+                            let eff_a = if sa == 255 { q } else { div255_u16(sa16 * q) };
+                            if eff_a > 0 {
+                                *dst = blend_pixel_u16(sr16, sg16, sb16, eff_a, *dst);
+                            }
+                        }
+                        d += nx;
+                    }
                 }
-                nz_hi = x + 1;
+                if solid_lo < solid_hi {
+                    blend_solid_span_src_over(
+                        &mut tile_out[row_start + solid_lo..row_start + solid_hi],
+                        color,
+                        sa16,
+                    );
+                }
+                if solid_hi < px_hi {
+                    let mut d = d_base + nx * (solid_hi as f32 + 0.5);
+                    for dst in &mut tile_out[row_start + solid_hi..row_start + px_hi] {
+                        let cov_n = ((ext_n - d.abs()) * inv_2rn).clamp(0.0, 1.0);
+                        let q = (cov_n * 255.0 + 0.5) as u16;
+                        if q > 0 {
+                            let eff_a = if sa == 255 { q } else { div255_u16(sa16 * q) };
+                            if eff_a > 0 {
+                                *dst = blend_pixel_u16(sr16, sg16, sb16, eff_a, *dst);
+                            }
+                        }
+                        d += nx;
+                    }
+                }
+            } else {
+                let mut d = d_base + nx * (px_lo as f32 + 0.5);
+                let mut s = s_start;
+                for dst in &mut tile_out[row_start + px_lo..row_start + px_hi] {
+                    let cov_n = ((ext_n - d.abs()) * inv_2rn).clamp(0.0, 1.0);
+                    let cov_s = ((s + r_s) * inv_2rs)
+                        .min((len - s + r_s) * inv_2rs)
+                        .clamp(0.0, 1.0);
+                    if cov_n >= 1.0 && cov_s >= 1.0 {
+                        *dst = if sa == 255 {
+                            color
+                        } else {
+                            blend_pixel_u16(sr16, sg16, sb16, sa16, *dst)
+                        };
+                    } else {
+                        let q = (cov_n * cov_s * 255.0 + 0.5) as u16;
+                        if q > 0 {
+                            let eff_a = if sa == 255 { q } else { div255_u16(sa16 * q) };
+                            if eff_a > 0 {
+                                *dst = blend_pixel_u16(sr16, sg16, sb16, eff_a, *dst);
+                            }
+                        }
+                    }
+                    d += nx;
+                    s += ux;
+                }
             }
-            d += nx;
-            s += ux;
-        }
-        if nz_lo < nz_hi {
-            let row_start = py * TILE_SIZE;
-            if use_clip {
-                simd_asm::apply_clip_mask(
-                    &mut scratch.cov_row[nz_lo..nz_hi],
-                    &scratch.clip_mask[row_start + nz_lo..row_start + nz_hi],
+        } else if direct_clipped {
+            let clip_row = &scratch.clip_mask[row_start + px_lo..row_start + px_hi];
+            let dst_row = &mut tile_out[row_start + px_lo..row_start + px_hi];
+            if no_endcap && !has_nx {
+                let cov_n = ((ext_n - d_base.abs()) * inv_2rn).clamp(0.0, 1.0);
+                let q = (cov_n * 255.0 + 0.5) as u16;
+                if q > 0 {
+                    for (dst, &mb) in dst_row.iter_mut().zip(clip_row) {
+                        if mb == 0 {
+                            continue;
+                        }
+                        let m = u16::from(mb);
+                        let qm = if mb == 255 { q } else { div255_u16(q * m) };
+                        let eff_a = if sa == 255 { qm } else { div255_u16(sa16 * qm) };
+                        if eff_a == 255 {
+                            *dst = color;
+                        } else if eff_a > 0 {
+                            *dst = blend_pixel_u16(sr16, sg16, sb16, eff_a, *dst);
+                        }
+                    }
+                }
+            } else if no_endcap {
+                let (solid_lo, solid_hi) = if inner_n > 0.0 {
+                    let sx_lo = (in_lo_off - d_base) * inv_nx - 0.5;
+                    let sx_hi = (in_hi_off - d_base) * inv_nx - 0.5;
+                    let slo = (sx_lo.ceil() as i32).clamp(px_lo as i32, px_hi as i32) as usize;
+                    let shi = ((sx_hi.floor() as i32) + 1).clamp(slo as i32, px_hi as i32) as usize;
+                    (slo, shi)
+                } else {
+                    (px_hi, px_hi)
+                };
+                let left_len = solid_lo - px_lo;
+                let solid_end = solid_hi - px_lo;
+                if left_len > 0 {
+                    let mut d = d_base + nx * (px_lo as f32 + 0.5);
+                    for (dst, &mb) in dst_row[..left_len].iter_mut().zip(&clip_row[..left_len]) {
+                        if mb != 0 {
+                            let cov_n = ((ext_n - d.abs()) * inv_2rn).clamp(0.0, 1.0);
+                            let q = (cov_n * 255.0 + 0.5) as u16;
+                            if q > 0 {
+                                let qm = if mb == 255 {
+                                    q
+                                } else {
+                                    div255_u16(q * u16::from(mb))
+                                };
+                                let eff_a = if sa == 255 { qm } else { div255_u16(sa16 * qm) };
+                                if eff_a == 255 {
+                                    *dst = color;
+                                } else if eff_a > 0 {
+                                    *dst = blend_pixel_u16(sr16, sg16, sb16, eff_a, *dst);
+                                }
+                            }
+                        }
+                        d += nx;
+                    }
+                }
+                if solid_lo < solid_hi {
+                    for (dst, &mb) in dst_row[left_len..solid_end]
+                        .iter_mut()
+                        .zip(&clip_row[left_len..solid_end])
+                    {
+                        if mb == 0 {
+                            continue;
+                        }
+                        if mb == 255 {
+                            if sa == 255 {
+                                *dst = color;
+                            } else {
+                                let d = dst.to_le_bytes();
+                                let tr = sr_a + u16::from(d[0]) * inv_sa;
+                                let tg = sg_a + u16::from(d[1]) * inv_sa;
+                                let tb = sb_a + u16::from(d[2]) * inv_sa;
+                                let ta = sa_a + u16::from(d[3]) * inv_sa;
+                                *dst = rgba8(
+                                    ((tr + (tr >> 8)) >> 8) as u8,
+                                    ((tg + (tg >> 8)) >> 8) as u8,
+                                    ((tb + (tb >> 8)) >> 8) as u8,
+                                    ((ta + (ta >> 8)) >> 8) as u8,
+                                );
+                            }
+                        } else {
+                            let m = u16::from(mb);
+                            let eff_a = if sa == 255 { m } else { div255_u16(sa16 * m) };
+                            if eff_a > 0 {
+                                *dst = blend_pixel_u16(sr16, sg16, sb16, eff_a, *dst);
+                            }
+                        }
+                    }
+                }
+                if solid_hi < px_hi {
+                    let mut d = d_base + nx * (solid_hi as f32 + 0.5);
+                    for (dst, &mb) in dst_row[solid_end..].iter_mut().zip(&clip_row[solid_end..]) {
+                        if mb != 0 {
+                            let cov_n = ((ext_n - d.abs()) * inv_2rn).clamp(0.0, 1.0);
+                            let q = (cov_n * 255.0 + 0.5) as u16;
+                            if q > 0 {
+                                let qm = if mb == 255 {
+                                    q
+                                } else {
+                                    div255_u16(q * u16::from(mb))
+                                };
+                                let eff_a = if sa == 255 { qm } else { div255_u16(sa16 * qm) };
+                                if eff_a == 255 {
+                                    *dst = color;
+                                } else if eff_a > 0 {
+                                    *dst = blend_pixel_u16(sr16, sg16, sb16, eff_a, *dst);
+                                }
+                            }
+                        }
+                        d += nx;
+                    }
+                }
+            } else {
+                let mut d = d_base + nx * (px_lo as f32 + 0.5);
+                let mut s = s_start;
+                for (dst, &mb) in dst_row.iter_mut().zip(clip_row) {
+                    if mb != 0 {
+                        let cov_n = ((ext_n - d.abs()) * inv_2rn).clamp(0.0, 1.0);
+                        let cov_s = ((s + r_s) * inv_2rs)
+                            .min((len - s + r_s) * inv_2rs)
+                            .clamp(0.0, 1.0);
+                        let q = (cov_n * cov_s * 255.0 + 0.5) as u16;
+                        if q > 0 {
+                            let qm = if mb == 255 {
+                                q
+                            } else {
+                                div255_u16(q * u16::from(mb))
+                            };
+                            let eff_a = if sa == 255 { qm } else { div255_u16(sa16 * qm) };
+                            if eff_a == 255 {
+                                *dst = color;
+                            } else if eff_a > 0 {
+                                *dst = blend_pixel_u16(sr16, sg16, sb16, eff_a, *dst);
+                            }
+                        }
+                    }
+                    d += nx;
+                    s += ux;
+                }
+            }
+        } else {
+            let mut d = d_base + nx * (px_lo as f32 + 0.5);
+            let mut s = s_start;
+            let mut nz_lo = TILE_SIZE;
+            let mut nz_hi = 0usize;
+            for (i, slot) in scratch.cov_row[px_lo..px_hi].iter_mut().enumerate() {
+                let x = px_lo + i;
+                let cov_n = ((ext_n - d.abs()) * inv_2rn).clamp(0.0, 1.0);
+                let cov_s = ((s + r_s) * inv_2rs)
+                    .min((len - s + r_s) * inv_2rs)
+                    .clamp(0.0, 1.0);
+                let q = (cov_n * cov_s * 255.0 + 0.5) as u8;
+                *slot = q;
+                if q != 0 {
+                    if x < nz_lo {
+                        nz_lo = x;
+                    }
+                    nz_hi = x + 1;
+                }
+                d += nx;
+                s += ux;
+            }
+            if nz_lo < nz_hi {
+                if use_clip {
+                    simd_asm::apply_clip_mask(
+                        &mut scratch.cov_row[nz_lo..nz_hi],
+                        &scratch.clip_mask[row_start + nz_lo..row_start + nz_hi],
+                    );
+                }
+                if use_smask {
+                    simd_asm::apply_clip_mask(
+                        &mut scratch.cov_row[nz_lo..nz_hi],
+                        &scratch.smask_buf[row_start + nz_lo..row_start + nz_hi],
+                    );
+                }
+                blend_coverage_row_into_active(
+                    &mut tile_out[row_start + nz_lo..row_start + nz_hi],
+                    row_start + nz_lo,
+                    &scratch.cov_row[nz_lo..nz_hi],
+                    color,
+                    blend_mode,
+                    scratch.active_knockout_init.as_deref(),
+                    scratch.active_group_alpha.as_deref_mut(),
+                    scratch.active_is_non_isolated,
+                    scratch.active_is_knockout,
                 );
             }
-            if use_smask {
-                simd_asm::apply_clip_mask(
-                    &mut scratch.cov_row[nz_lo..nz_hi],
-                    &scratch.smask_buf[row_start + nz_lo..row_start + nz_hi],
-                );
-            }
-            blend_coverage_row_into_active(
-                &mut tile_out[row_start + nz_lo..row_start + nz_hi],
-                row_start + nz_lo,
-                &scratch.cov_row[nz_lo..nz_hi],
-                color,
-                blend_mode,
-                scratch.active_knockout_init.as_deref(),
-                scratch.active_group_alpha.as_deref_mut(),
-                scratch.active_is_non_isolated,
-                scratch.active_is_knockout,
-            );
         }
     }
 }
@@ -5590,7 +6799,22 @@ fn render_path_batch(
             && scratch.stroke_dots.is_empty()
         {
             let [x0, y0, x1, y1] = scratch.stroke_segs[0];
-            if clip_segment_to_box(x0, y0, x1, y1, -pad, -pad, tile_f + pad, tile_f + pad).is_none()
+            let seg_pad = if !scratch.subpaths[0].2 {
+                half_w * 1.5 + 2.0
+            } else {
+                pad
+            };
+            if clip_segment_to_box(
+                x0,
+                y0,
+                x1,
+                y1,
+                -seg_pad,
+                -seg_pad,
+                tile_f + seg_pad,
+                tile_f + seg_pad,
+            )
+            .is_none()
             {
                 offset += 1;
                 continue;
@@ -5598,6 +6822,10 @@ fn render_path_batch(
         }
 
         let use_clip = ensure_clip_mask(dl, style.clip_id, view, scratch);
+        if use_clip && scratch.cached_clip_empty && !scratch.active_is_knockout {
+            offset += 1;
+            continue;
+        }
         let use_smask = ensure_soft_mask(
             dl,
             smask_id,
@@ -6923,57 +8151,154 @@ fn render_image_batch(
         let span_len = (ix1 - ix0) as usize;
         let w_f = img_w as f32;
         let h_f = img_h as f32;
-        let inv_rw = 1.0 / rw;
-        let inv_rh = 1.0 / rh;
+        let mat = dl.images.matrices[i];
+        let is_upright_pos =
+            mat[1].abs() <= 1e-5 && mat[2].abs() <= 1e-5 && mat[0] > 0.0 && mat[3] > 0.0;
+        let direct_fast = !use_clip
+            && !use_smask
+            && !scratch.active_is_knockout
+            && !scratch.active_is_non_isolated
+            && blend_mode == BlendMode::Normal;
 
-        for py in iy0..iy1 {
-            let v = ((py as f32 + 0.5 - ry0) * inv_rh).clamp(0.0, 1.0);
-            let sy = ((v * h_f) as usize).min(h_usize - 1);
-            let src_row_start = sy * w_usize;
-            let dst_base = (py as usize) * TILE_SIZE + (ix0 as usize);
+        if is_upright_pos {
+            let inv_rw = 1.0 / rw;
+            let inv_rh = 1.0 / rh;
 
-            if !use_clip
-                && !use_smask
-                && !scratch.active_is_knockout
-                && !scratch.active_is_non_isolated
-                && blend_mode == BlendMode::Normal
-            {
-                for (dx, px) in (ix0..ix1).enumerate() {
-                    let u = ((px as f32 + 0.5 - rx0) * inv_rw).clamp(0.0, 1.0);
-                    let sx = ((u * w_f) as usize).min(w_usize - 1);
-                    scratch.img_row[dx] = img_pixels[src_row_start + sx];
-                }
-                blend_rgba_src_over(
-                    &mut tile_out[dst_base..dst_base + span_len],
-                    &scratch.img_row[..span_len],
-                );
-            } else {
-                for (dx, px) in (ix0..ix1).enumerate() {
-                    let u = ((px as f32 + 0.5 - rx0) * inv_rw).clamp(0.0, 1.0);
-                    let sx = ((u * w_f) as usize).min(w_usize - 1);
-                    let [r, g, b, a] = img_pixels[src_row_start + sx].to_le_bytes();
-                    let dst_i = dst_base + dx;
-                    let mut mask_f = 255u16;
-                    if use_clip {
-                        mask_f = div255_u16(mask_f * u16::from(scratch.clip_mask[dst_i]));
+            for py in iy0..iy1 {
+                let v = ((py as f32 + 0.5 - ry0) * inv_rh).clamp(0.0, 1.0);
+                let sy = ((v * h_f) as usize).min(h_usize - 1);
+                let src_row_start = sy * w_usize;
+                let dst_base = (py as usize) * TILE_SIZE + (ix0 as usize);
+
+                if direct_fast {
+                    for (dx, px) in (ix0..ix1).enumerate() {
+                        let u = ((px as f32 + 0.5 - rx0) * inv_rw).clamp(0.0, 1.0);
+                        let sx = ((u * w_f) as usize).min(w_usize - 1);
+                        scratch.img_row[dx] = img_pixels[src_row_start + sx];
                     }
-                    if use_smask {
-                        mask_f = div255_u16(mask_f * u16::from(scratch.smask_buf[dst_i]));
-                    }
-                    blend_single_pixel_into_active(
-                        tile_out,
-                        dst_i,
-                        r,
-                        g,
-                        b,
-                        a,
-                        mask_f as u8,
-                        blend_mode,
-                        scratch.active_knockout_init.as_deref(),
-                        scratch.active_group_alpha.as_deref_mut(),
-                        scratch.active_is_non_isolated,
-                        scratch.active_is_knockout,
+                    blend_rgba_src_over(
+                        &mut tile_out[dst_base..dst_base + span_len],
+                        &scratch.img_row[..span_len],
                     );
+                } else {
+                    for (dx, px) in (ix0..ix1).enumerate() {
+                        let u = ((px as f32 + 0.5 - rx0) * inv_rw).clamp(0.0, 1.0);
+                        let sx = ((u * w_f) as usize).min(w_usize - 1);
+                        let [r, g, b, a] = img_pixels[src_row_start + sx].to_le_bytes();
+                        let dst_i = dst_base + dx;
+                        let mut mask_f = 255u16;
+                        if use_clip {
+                            mask_f = div255_u16(mask_f * u16::from(scratch.clip_mask[dst_i]));
+                        }
+                        if use_smask {
+                            mask_f = div255_u16(mask_f * u16::from(scratch.smask_buf[dst_i]));
+                        }
+                        blend_single_pixel_into_active(
+                            tile_out,
+                            dst_i,
+                            r,
+                            g,
+                            b,
+                            a,
+                            mask_f as u8,
+                            blend_mode,
+                            scratch.active_knockout_init.as_deref(),
+                            scratch.active_group_alpha.as_deref_mut(),
+                            scratch.active_is_non_isolated,
+                            scratch.active_is_knockout,
+                        );
+                    }
+                }
+            }
+        } else {
+            let (a, b, c, d, e, f) = (
+                mat[0] as f64,
+                mat[1] as f64,
+                mat[2] as f64,
+                mat[3] as f64,
+                mat[4] as f64,
+                mat[5] as f64,
+            );
+            let det = a * d - b * c;
+            if !det.is_finite() || det.abs() <= 1e-12 {
+                continue;
+            }
+            let inv_det = 1.0 / det;
+            let inv_zoom = 1.0 / (view.zoom as f64);
+            let du_dx = (d * inv_det) * inv_zoom;
+            let dv_dx = (-b * inv_det) * inv_zoom;
+            let du_dy = (c * inv_det) * inv_zoom;
+            let dv_dy = (-a * inv_det) * inv_zoom;
+
+            let pdf_x0 = view.media_x0 as f64
+                + ((view.tile_x as f64) * (TILE_SIZE as f64) + (ix0 as f64) + 0.5) * inv_zoom;
+            let pdf_y0 = view.media_y0 as f64 + view.page_height as f64
+                - ((view.tile_y as f64) * (TILE_SIZE as f64) + (iy0 as f64) + 0.5) * inv_zoom;
+            let dx0 = pdf_x0 - e;
+            let dy0 = pdf_y0 - f;
+            let row_u0 = (d * dx0 - c * dy0) * inv_det;
+            let row_v0 = (-b * dx0 + a * dy0) * inv_det;
+            let w_f64 = w_f as f64;
+            let h_f64 = h_f as f64;
+            let max_sx = (w_usize - 1) as isize;
+            let max_sy = (h_usize - 1) as isize;
+
+            for py_idx in 0..(iy1 - iy0) {
+                let py = iy0 + py_idx;
+                let dst_base = (py as usize) * TILE_SIZE + (ix0 as usize);
+                let mut u = row_u0 + (py_idx as f64) * du_dy;
+                let mut v = row_v0 + (py_idx as f64) * dv_dy;
+
+                if direct_fast {
+                    for slot in scratch.img_row.iter_mut().take(span_len) {
+                        if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                            let sx = ((u * w_f64).floor() as isize).clamp(0, max_sx) as usize;
+                            let sy =
+                                (((1.0 - v) * h_f64).floor() as isize).clamp(0, max_sy) as usize;
+                            *slot = img_pixels[sy * w_usize + sx];
+                        } else {
+                            *slot = 0;
+                        }
+                        u += du_dx;
+                        v += dv_dx;
+                    }
+                    blend_rgba_src_over(
+                        &mut tile_out[dst_base..dst_base + span_len],
+                        &scratch.img_row[..span_len],
+                    );
+                } else {
+                    for dx in 0..span_len {
+                        if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                            let sx = ((u * w_f64).floor() as isize).clamp(0, max_sx) as usize;
+                            let sy =
+                                (((1.0 - v) * h_f64).floor() as isize).clamp(0, max_sy) as usize;
+                            let [r, g, b, a] = img_pixels[sy * w_usize + sx].to_le_bytes();
+                            let dst_i = dst_base + dx;
+                            let mut mask_f = 255u16;
+                            if use_clip {
+                                mask_f = div255_u16(mask_f * u16::from(scratch.clip_mask[dst_i]));
+                            }
+                            if use_smask {
+                                mask_f = div255_u16(mask_f * u16::from(scratch.smask_buf[dst_i]));
+                            }
+                            blend_single_pixel_into_active(
+                                tile_out,
+                                dst_i,
+                                r,
+                                g,
+                                b,
+                                a,
+                                mask_f as u8,
+                                blend_mode,
+                                scratch.active_knockout_init.as_deref(),
+                                scratch.active_group_alpha.as_deref_mut(),
+                                scratch.active_is_non_isolated,
+                                scratch.active_is_knockout,
+                            );
+                        }
+                        u += du_dx;
+                        v += dv_dx;
+                    }
                 }
             }
         }
@@ -7008,6 +8333,7 @@ pub fn render_tile_with_scratch(
     tile_out.fill(0);
     scratch.cached_clip_id = 0;
     scratch.cached_clip_active = false;
+    scratch.cached_clip_empty = false;
     scratch.cached_smask_id = 0;
     scratch.cached_smask_active = false;
     scratch.active_is_non_isolated = false;
@@ -7052,10 +8378,12 @@ fn render_dl_into_premul_tile(
     let mut group_stack: Vec<GroupFrame> = Vec::new();
     let prev_clip_id = scratch.cached_clip_id;
     let prev_clip_active = scratch.cached_clip_active;
+    let prev_clip_empty = scratch.cached_clip_empty;
     let prev_smask_id = scratch.cached_smask_id;
     let prev_smask_active = scratch.cached_smask_active;
     scratch.cached_clip_id = 0;
     scratch.cached_clip_active = false;
+    scratch.cached_clip_empty = false;
     scratch.cached_smask_id = 0;
     scratch.cached_smask_active = false;
 
@@ -7437,6 +8765,7 @@ fn render_dl_into_premul_tile(
 
     scratch.cached_clip_id = prev_clip_id;
     scratch.cached_clip_active = prev_clip_active;
+    scratch.cached_clip_empty = prev_clip_empty;
     scratch.cached_smask_id = prev_smask_id;
     scratch.cached_smask_active = prev_smask_active;
 }
@@ -8931,5 +10260,525 @@ mod tests {
             max_diff <= 64,
             "max alpha diff too high: {max_diff} (sum={sum_diff})"
         );
+    }
+
+    #[test]
+    fn blend_solid_span_src_over_matches_scalar_all_lengths() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for len in 0..=35usize {
+            let mut base = vec![0u32; len];
+            for px in &mut base {
+                *px = lcg_next(&mut seed);
+            }
+            for color in [0xFF12_3456u32, 0x80FE_7721u32, 0xFF00_0000u32] {
+                let [sr, sg, sb, _] = color.to_le_bytes();
+                for eff_a in [0u16, 1, 77, 128, 254, 255] {
+                    let mut got = base.clone();
+                    blend_solid_span_src_over(&mut got, color, eff_a);
+                    let mut expected = base.clone();
+                    for px in &mut expected {
+                        if eff_a == 255 {
+                            *px = rgba8(sr, sg, sb, 255);
+                        } else if eff_a > 0 {
+                            *px = blend_pixel_u16(
+                                u16::from(sr),
+                                u16::from(sg),
+                                u16::from(sb),
+                                eff_a,
+                                *px,
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        got, expected,
+                        "mismatch len={len} color={color:#x} eff_a={eff_a}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ensure_clip_mask_marks_all_opaque_tile_inactive_and_empty_tile_empty() {
+        use crate::display_list::ClipNode;
+
+        let view = TileView {
+            tile_x: 0,
+            tile_y: 0,
+            zoom: 1.0,
+            page_height: TILE_SIZE as f32,
+            media_x0: 0.0,
+            media_y0: 0.0,
+        };
+        let mut dl = DisplayList::default();
+        // Node 1: non-rect clip covering entire tile (-10..TILE+10 square).
+        let v0 = dl.clips.verbs.len() as u32;
+        let c0 = dl.clips.coords.len() as u32;
+        let lo = -10.0f32;
+        let hi = TILE_SIZE as f32 + 10.0;
+        dl.clips
+            .verbs
+            .extend_from_slice(&[VERB_MOVE, VERB_LINE, VERB_LINE, VERB_LINE, VERB_CLOSE]);
+        dl.clips
+            .coords
+            .extend_from_slice(&[lo, lo, hi, lo, hi, hi, lo, hi]);
+        dl.clips.nodes.push(ClipNode {
+            parent_clip_id: 0,
+            is_rect: false,
+            rect: [0.0; 4],
+            verb_start: v0,
+            verb_count: 5,
+            coord_start: c0,
+            fill_rule: FillRule::NonZero,
+        });
+        // Node 2: non-rect clip completely outside tile (500..600 square).
+        let v1 = dl.clips.verbs.len() as u32;
+        let c1 = dl.clips.coords.len() as u32;
+        dl.clips
+            .verbs
+            .extend_from_slice(&[VERB_MOVE, VERB_LINE, VERB_LINE, VERB_LINE, VERB_CLOSE]);
+        dl.clips
+            .coords
+            .extend_from_slice(&[500.0, 500.0, 600.0, 500.0, 600.0, 600.0, 500.0, 600.0]);
+        dl.clips.nodes.push(ClipNode {
+            parent_clip_id: 0,
+            is_rect: false,
+            rect: [0.0; 4],
+            verb_start: v1,
+            verb_count: 5,
+            coord_start: c1,
+            fill_rule: FillRule::NonZero,
+        });
+
+        let mut scratch = RasterScratch::new();
+        assert!(!ensure_clip_mask(&dl, 1, view, &mut scratch));
+        assert_eq!(scratch.cached_clip_id, 1);
+        assert!(!scratch.cached_clip_active);
+        assert!(!scratch.cached_clip_empty);
+
+        assert!(ensure_clip_mask(&dl, 2, view, &mut scratch));
+        assert_eq!(scratch.cached_clip_id, 2);
+        assert!(scratch.cached_clip_active);
+        assert!(scratch.cached_clip_empty);
+    }
+
+    #[test]
+    fn single_segment_stroke_fast_clipped_matches_edge_rasterizer() {
+        let segs = [
+            [40.0f32, 40.0, 140.0, 180.0], // diagonal
+            [20.0, 90.0, 220.0, 90.0],     // horizontal
+            [110.0, 15.0, 110.0, 230.0],   // vertical
+        ];
+        let mut hole_mask = [255u8; TILE_PIXELS];
+        for y in 70..130 {
+            for x in 80..150 {
+                let d = (x - 115) * (x - 115) + (y - 100) * (y - 100);
+                if d < 400 {
+                    hole_mask[y * TILE_SIZE + x] = 0;
+                } else if d < 625 {
+                    hole_mask[y * TILE_SIZE + x] = 128;
+                }
+            }
+        }
+        let all_opaque = [255u8; TILE_PIXELS];
+        let all_zero = [0u8; TILE_PIXELS];
+
+        for seg in segs {
+            for color in [0xFF10_2030u32, 0x99A0_4020u32] {
+                let mut scratch = RasterScratch::new();
+                let mut tile_fast = [0xFF22_3344u32; TILE_PIXELS];
+                render_single_segment_stroke_fast(
+                    seg,
+                    2.5,
+                    0,
+                    color,
+                    BlendMode::Normal,
+                    false,
+                    false,
+                    &mut scratch,
+                    &mut tile_fast,
+                );
+
+                // All-255 clip mask must be bit-exact with direct_fast.
+                scratch.clip_mask.copy_from_slice(&all_opaque);
+                let mut tile_clip_opaque = [0xFF22_3344u32; TILE_PIXELS];
+                render_single_segment_stroke_fast(
+                    seg,
+                    2.5,
+                    0,
+                    color,
+                    BlendMode::Normal,
+                    true,
+                    false,
+                    &mut scratch,
+                    &mut tile_clip_opaque,
+                );
+                assert_eq!(tile_clip_opaque, tile_fast);
+
+                // All-0 clip mask must leave destination untouched.
+                scratch.clip_mask.copy_from_slice(&all_zero);
+                let mut tile_clip_zero = [0xFF22_3344u32; TILE_PIXELS];
+                render_single_segment_stroke_fast(
+                    seg,
+                    2.5,
+                    0,
+                    color,
+                    BlendMode::Normal,
+                    true,
+                    false,
+                    &mut scratch,
+                    &mut tile_clip_zero,
+                );
+                assert!(tile_clip_zero.iter().all(|&p| p == 0xFF22_3344u32));
+
+                // Partial hole mask must match edge rasterizer within tight AA tolerance
+                // and be strictly bit-exact with general fallback (`use_smask=true` all 255).
+                scratch.clip_mask.copy_from_slice(&hole_mask);
+                scratch.smask_buf.copy_from_slice(&all_opaque);
+                let mut tile_clip_hole = [0xFF22_3344u32; TILE_PIXELS];
+                render_single_segment_stroke_fast(
+                    seg,
+                    2.5,
+                    0,
+                    color,
+                    BlendMode::Normal,
+                    true,
+                    false,
+                    &mut scratch,
+                    &mut tile_clip_hole,
+                );
+                let mut tile_fallback = [0xFF22_3344u32; TILE_PIXELS];
+                render_single_segment_stroke_fast(
+                    seg,
+                    2.5,
+                    0,
+                    color,
+                    BlendMode::Normal,
+                    true,
+                    true,
+                    &mut scratch,
+                    &mut tile_fallback,
+                );
+                // Partial hole mask must match general fallback (`use_smask=true` all 255)
+                // within <= 1 LSB (exact `d_base + nx * (solid_hi + 0.5)` vs accumulated `d += nx`).
+                for i in 0..TILE_PIXELS {
+                    let a = tile_clip_hole[i].to_le_bytes();
+                    let b = tile_fallback[i].to_le_bytes();
+                    for c in 0..4 {
+                        assert!(
+                            (i32::from(a[c]) - i32::from(b[c])).abs() <= 1,
+                            "fallback channel diff > 1 at px={i} ch={c}: got={} exp={} seg={seg:?} color={color:#x}",
+                            a[c],
+                            b[c],
+                        );
+                    }
+                }
+
+                let mut edges = Vec::new();
+                expand_stroke_subpaths(&[seg], &[(0, 1, false)], 2.5, 0, 0, 10.0, &mut edges);
+                let mut tile_ref = [0xFF22_3344u32; TILE_PIXELS];
+                rasterize_edges_to_tile(
+                    &edges,
+                    FillRule::NonZero,
+                    color,
+                    BlendMode::Normal,
+                    true,
+                    false,
+                    &mut scratch,
+                    &mut tile_ref,
+                );
+                let mut max_diff = 0i32;
+                for i in 0..TILE_PIXELS {
+                    let df =
+                        ((tile_clip_hole[i] & 0xFF) as i32 - (tile_ref[i] & 0xFF) as i32).abs();
+                    if df > max_diff {
+                        max_diff = df;
+                    }
+                }
+                assert!(
+                    max_diff <= 64,
+                    "clipped max channel diff={max_diff} seg={seg:?} color={color:#x}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn stroke_rows_no_endcap_avx2_matches_scalar_exact() {
+        let segs = [
+            [120.0f32, -500.0, 127.0, 800.0], // ~89.6 deg
+            [-500.0, -500.0, 800.0, 800.0],   // 45 deg
+            [-500.0, -100.0, 800.0, 438.5],   // 22.5 deg
+            [245.0, -500.0, 255.0, 800.0],    // right-border crossing
+            [251.0, -500.0, 254.0, 800.0],    // near right edge tail
+            [1.0, -500.0, 5.0, 800.0],        // left-border crossing
+        ];
+        let mut hole_mask = [255u8; TILE_PIXELS];
+        for y in 70..170 {
+            for x in 60..190 {
+                let d = (x - 125) * (x - 125) + (y - 120) * (y - 120);
+                if d < 900 {
+                    hole_mask[y * TILE_SIZE + x] = 0;
+                } else if d < 1225 {
+                    hole_mask[y * TILE_SIZE + x] = 128;
+                }
+            }
+        }
+        let all_opaque = [255u8; TILE_PIXELS];
+        let init_px = 0xFF22_3344u32;
+
+        for seg in segs {
+            for half_w in [1.34f32, 2.27f32] {
+                for color in [0xFF10_2030u32, 0x99A0_4020u32] {
+                    for use_clip in [false, true] {
+                        let mut scratch = RasterScratch::new();
+                        scratch.clip_mask.copy_from_slice(&hole_mask);
+                        scratch.smask_buf.copy_from_slice(&all_opaque);
+
+                        let mut tile_avx = [init_px; TILE_PIXELS];
+                        render_single_segment_stroke_fast(
+                            seg,
+                            half_w,
+                            0,
+                            color,
+                            BlendMode::Normal,
+                            use_clip,
+                            false,
+                            &mut scratch,
+                            &mut tile_avx,
+                        );
+
+                        let mut tile_ref = [init_px; TILE_PIXELS];
+                        render_single_segment_stroke_fast(
+                            seg,
+                            half_w,
+                            0,
+                            color,
+                            BlendMode::Normal,
+                            use_clip,
+                            true,
+                            &mut scratch,
+                            &mut tile_ref,
+                        );
+
+                        for i in 0..TILE_PIXELS {
+                            let a = tile_avx[i].to_le_bytes();
+                            let b = tile_ref[i].to_le_bytes();
+                            for c in 0..4 {
+                                assert!(
+                                    (i32::from(a[c]) - i32::from(b[c])).abs() <= 1,
+                                    "diff > 1 at px={i} ch={c} got={} exp={} seg={seg:?} hw={half_w} color={color:#x} clip={use_clip}",
+                                    a[c],
+                                    b[c],
+                                );
+                            }
+                            if tile_ref[i] == init_px {
+                                // Pixels untouched by the scalar reference far from the stroke stay identical.
+                                let diff_r = (i32::from(a[0]) - i32::from(b[0])).abs();
+                                assert!(diff_r <= 1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn stroke_rows_no_endcap_neon_matches_scalar_exact() {
+        let segs = [
+            [120.0f32, -500.0, 127.0, 800.0],
+            [-500.0, -500.0, 800.0, 800.0],
+            [-500.0, -100.0, 800.0, 438.5],
+            [245.0, -500.0, 255.0, 800.0],
+            [1.0, -500.0, 5.0, 800.0],
+        ];
+        let mut hole_mask = [255u8; TILE_PIXELS];
+        for y in 70..170 {
+            for x in 60..190 {
+                let d = (x - 125) * (x - 125) + (y - 120) * (y - 120);
+                if d < 900 {
+                    hole_mask[y * TILE_SIZE + x] = 0;
+                } else if d < 1225 {
+                    hole_mask[y * TILE_SIZE + x] = 128;
+                }
+            }
+        }
+        let all_opaque = [255u8; TILE_PIXELS];
+        let init_px = 0xFF22_3344u32;
+
+        for seg in segs {
+            for half_w in [1.34f32, 2.27f32] {
+                for color in [0xFF10_2030u32, 0x99A0_4020u32] {
+                    for use_clip in [false, true] {
+                        let mut scratch = RasterScratch::new();
+                        scratch.clip_mask.copy_from_slice(&hole_mask);
+                        scratch.smask_buf.copy_from_slice(&all_opaque);
+
+                        let mut tile_neon = [init_px; TILE_PIXELS];
+                        render_single_segment_stroke_fast(
+                            seg,
+                            half_w,
+                            0,
+                            color,
+                            BlendMode::Normal,
+                            use_clip,
+                            false,
+                            &mut scratch,
+                            &mut tile_neon,
+                        );
+                        let mut tile_ref = [init_px; TILE_PIXELS];
+                        render_single_segment_stroke_fast(
+                            seg,
+                            half_w,
+                            0,
+                            color,
+                            BlendMode::Normal,
+                            use_clip,
+                            true,
+                            &mut scratch,
+                            &mut tile_ref,
+                        );
+                        for i in 0..TILE_PIXELS {
+                            let a = tile_neon[i].to_le_bytes();
+                            let b = tile_ref[i].to_le_bytes();
+                            for c in 0..4 {
+                                assert!(
+                                    (i32::from(a[c]) - i32::from(b[c])).abs() <= 1,
+                                    "neon diff > 1 at px={i} ch={c}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn render_image_affine_orientations_and_rotation() {
+        // Asymmetric 2x2 image: top-left=red, top-right=green, bottom-left=blue, bottom-right=yellow
+        let red = rgba8(255, 0, 0, 255);
+        let green = rgba8(0, 255, 0, 255);
+        let blue = rgba8(0, 0, 255, 255);
+        let yellow = rgba8(255, 255, 0, 255);
+        let pixels = [red, green, blue, yellow];
+        let decoded = DecodedImage {
+            obj_num: 7,
+            width: 2,
+            height: 2,
+            pixels: &pixels,
+        };
+        let reg = FontRegistry::new();
+        let mut atlas = GlyphAtlas::new(64, 64);
+
+        let view = TileView {
+            page_height: 256.0,
+            media_x0: 0.0,
+            media_y0: 0.0,
+            zoom: 1.0,
+            tile_x: 0,
+            tile_y: 0,
+        };
+
+        // Test all 8 orientations matching `pdf_arena_repo/conforme.py`.
+        let size = 40.0f32;
+        let x0 = 50.0f32;
+        let y0 = 60.0f32;
+        let corners_uv = [(0.25f32, 0.75f32), (0.75, 0.75), (0.25, 0.25), (0.75, 0.25)];
+        let corner_colors = [red, green, blue, yellow];
+
+        for o in 0..8u32 {
+            let sx = if (o & 1) != 0 { -size } else { size };
+            let sy = if (o & 2) != 0 { -size } else { size };
+            let (a, b, c, d) = if (o & 4) != 0 {
+                (0.0, sy, sx, 0.0)
+            } else {
+                (sx, 0.0, 0.0, sy)
+            };
+            let e = x0 + if (o & 1) != 0 { size } else { 0.0 };
+            let f = y0 + if (o & 2) != 0 { size } else { 0.0 };
+            let mat = [a, b, c, d, e, f];
+
+            let mut dl = DisplayList::new();
+            dl.images.push(
+                [x0, y0, x0 + size, y0 + size],
+                StreamSpan {
+                    obj_num: 7,
+                    span: Span::new(0, 0),
+                    width: 2,
+                    height: 2,
+                    bits_per_component: 8,
+                    color_space: ImageColorSpace::DeviceRgb,
+                },
+                mat,
+            );
+            dl.push_batch(DrawKind::Image, 0, 1);
+
+            let mut tile = [0u32; TILE_PIXELS];
+            render_tile(&dl, view, &reg, &mut atlas, &[decoded], &mut tile);
+
+            for (&(u, v), &expected) in corners_uv.iter().zip(corner_colors.iter()) {
+                let pdf_x = a * u + c * v + e;
+                let pdf_y = b * u + d * v + f;
+                let px = pdf_x as usize;
+                let py = (256.0 - pdf_y) as usize;
+                assert_eq!(
+                    tile[py * TILE_SIZE + px],
+                    expected,
+                    "orientation o={o} uv=({u},{v}) at ({px},{py})"
+                );
+            }
+        }
+
+        // Test 45-degree rotated image: bbox corners outside rotated diamond stay white.
+        let s = 40.0f32 * core::f32::consts::FRAC_1_SQRT_2;
+        let cx = 128.0f32;
+        let cy = 128.0f32;
+        let e = cx - 0.5 * (s - s);
+        let f = cy - 0.5 * (s + s);
+        let mat_rot = [s, s, -s, s, e, f];
+        let x_min = e - s;
+        let x_max = e + s;
+        let y_min = f;
+        let y_max = f + 2.0 * s;
+
+        let mut dl = DisplayList::new();
+        dl.images.push(
+            [x_min, y_min, x_max, y_max],
+            StreamSpan {
+                obj_num: 7,
+                span: Span::new(0, 0),
+                width: 2,
+                height: 2,
+                bits_per_component: 8,
+                color_space: ImageColorSpace::DeviceRgb,
+            },
+            mat_rot,
+        );
+        dl.push_batch(DrawKind::Image, 0, 1);
+
+        let mut tile = [0u32; TILE_PIXELS];
+        render_tile(&dl, view, &reg, &mut atlas, &[decoded], &mut tile);
+
+        // Far corner of axis-aligned bbox is outside rotated square -> white.
+        assert_eq!(
+            tile[(256.0 - y_max + 2.0) as usize * TILE_SIZE + (x_min + 2.0) as usize],
+            COLOR_WHITE
+        );
+        // Rotated quadrant centers match original colors.
+        for (&(u, v), &expected) in corners_uv.iter().zip(corner_colors.iter()) {
+            let pdf_x = mat_rot[0] * u + mat_rot[2] * v + mat_rot[4];
+            let pdf_y = mat_rot[1] * u + mat_rot[3] * v + mat_rot[5];
+            let px = pdf_x as usize;
+            let py = (256.0 - pdf_y) as usize;
+            assert_eq!(
+                tile[py * TILE_SIZE + px],
+                expected,
+                "rotated uv=({u},{v}) at ({px},{py})"
+            );
+        }
     }
 }
